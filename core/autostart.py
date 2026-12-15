@@ -1,0 +1,287 @@
+"""Windows 登录自启：管理一个指向当前 LiteWifi 的当前用户任务计划。
+
+自启只负责在用户登录后打开应用，不代替用户开启热点；热点仍由 Windows
+移动热点接口按需启停。任务以 HighestAvailable 运行，因此打包版在登录自启
+时无需再交互确认 UAC；任务定义包含关闭电池限制与取消 72 小时执行时限，
+因为桌面热点工具需要常驻托盘。
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from typing import Optional
+
+try:
+    import win32api
+except ImportError:  # 模块只在 Windows 运行；缺失时在真正读写任务时给出可读提示。
+    win32api = None
+
+
+TASK_NAME = "LiteWifi Autostart"
+LOGON_DELAY = "PT5S"
+TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+TASK_DESCRIPTION = "登录 Windows 后自动启动 LiteWifi 热点管理工具（不自动开启热点）"
+
+_SCHTASKS = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "schtasks.exe")
+_COMMAND_TIMEOUT = 20.0
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class AutostartError(RuntimeError):
+    """开机自启操作失败，消息可直接展示给用户。"""
+
+
+@dataclass(frozen=True)
+class AutostartTarget:
+    """任务计划应启动的程序；命令不带引号，参数字符串使用 Windows 引号规则。"""
+
+    command: str
+    arguments: str = ""
+    working_directory: str = ""
+
+
+@dataclass(frozen=True)
+class AutostartStatus:
+    """从真实任务计划读取的状态。active 才表示当前这个程序会随登录启动。"""
+
+    installed: bool
+    enabled: bool
+    points_to_current: bool
+    command: str = ""
+    arguments: str = ""
+
+    @property
+    def is_active(self) -> bool:
+        return self.installed and self.enabled and self.points_to_current
+
+
+@dataclass(frozen=True)
+class _ProcessResult:
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+
+
+def _norm_path(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path.strip().strip(chr(34))))
+
+
+def _current_user_name() -> str:
+    """返回任务计划接受的本机或域账户名（DOMAIN\\user）。"""
+    try:
+        if win32api is None:
+            raise RuntimeError("pywin32 is unavailable")
+        name = str(win32api.GetUserNameEx(2) or "").strip()
+        if name:
+            return name
+    except Exception:
+        pass
+    user = os.environ.get("USERNAME", "").strip()
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    if not user:
+        raise AutostartError("无法识别当前 Windows 用户，不能设置开机自启。")
+    return f"{domain}\\{user}" if domain else user
+
+
+def current_target() -> AutostartTarget:
+    """当前正在运行的应用身份：打包版指向 EXE；源码运行指向同一解释器加 main.py。"""
+    if getattr(sys, "frozen", False):
+        executable = os.path.abspath(sys.executable)
+        return AutostartTarget(executable, "", os.path.dirname(executable))
+    script = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, "main.py"))
+    interpreter = os.path.abspath(sys.executable)
+    # 源码启动用 pythonw 避免登录时额外出现一个控制台；仍是这个虚拟环境的解释器。
+    pythonw = os.path.join(os.path.dirname(interpreter), "pythonw.exe")
+    if os.path.isfile(pythonw):
+        interpreter = pythonw
+    return AutostartTarget(interpreter, subprocess.list2cmdline([script]), os.path.dirname(script))
+
+
+def _tag(name: str) -> str:
+    return f"{{{TASK_NS}}}{name}"
+
+
+def _add(parent, name: str, text: Optional[str] = None, **attributes: str):
+    node = ET.SubElement(parent, _tag(name), attributes)
+    if text is not None:
+        node.text = text
+    return node
+
+
+def build_task_xml(target: AutostartTarget, user: str) -> str:
+    """构造登录触发的任务定义。保留显式设置，避免默认的电池/时长限制。"""
+    if not target.command or not os.path.isabs(target.command):
+        raise AutostartError("自启程序路径必须是绝对路径。")
+    if not user:
+        raise AutostartError("缺少当前 Windows 用户，不能设置登录自启。")
+    ET.register_namespace("", TASK_NS)
+    root = ET.Element(_tag("Task"), {"version": "1.2"})
+    info = _add(root, "RegistrationInfo")
+    _add(info, "Description", TASK_DESCRIPTION)
+    _add(info, "URI", "\\" + TASK_NAME)
+
+    triggers = _add(root, "Triggers")
+    logon = _add(triggers, "LogonTrigger")
+    _add(logon, "Enabled", "true")
+    _add(logon, "UserId", user)
+    _add(logon, "Delay", LOGON_DELAY)
+
+    principals = _add(root, "Principals")
+    principal = _add(principals, "Principal", id="Author")
+    _add(principal, "UserId", user)
+    _add(principal, "LogonType", "InteractiveToken")
+    _add(principal, "RunLevel", "HighestAvailable")
+
+    settings = _add(root, "Settings")
+    _add(settings, "MultipleInstancesPolicy", "IgnoreNew")
+    _add(settings, "DisallowStartIfOnBatteries", "false")
+    _add(settings, "StopIfGoingOnBatteries", "false")
+    _add(settings, "AllowHardTerminate", "true")
+    _add(settings, "StartWhenAvailable", "false")
+    _add(settings, "RunOnlyIfNetworkAvailable", "false")
+    idle = _add(settings, "IdleSettings")
+    _add(idle, "StopOnIdleEnd", "false")
+    _add(idle, "RestartOnIdle", "false")
+    _add(settings, "AllowStartOnDemand", "true")
+    _add(settings, "Enabled", "true")
+    _add(settings, "Hidden", "false")
+    _add(settings, "RunOnlyIfIdle", "false")
+    _add(settings, "WakeToRun", "false")
+    _add(settings, "ExecutionTimeLimit", "PT0S")
+    _add(settings, "Priority", "7")
+
+    actions = _add(root, "Actions", Context="Author")
+    execute = _add(actions, "Exec")
+    _add(execute, "Command", target.command)
+    if target.arguments:
+        _add(execute, "Arguments", target.arguments)
+    if target.working_directory:
+        _add(execute, "WorkingDirectory", target.working_directory)
+    xml = ET.tostring(root, encoding="unicode")
+    return '<?xml version="1.0" encoding="UTF-16"?>\r\n' + xml
+
+
+def _decode(data: bytes) -> str:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("mbcs", errors="replace")
+
+
+def _detail(result: _ProcessResult) -> str:
+    text = _decode(result.stderr or result.stdout)
+    text = " ".join(text.split()).strip()
+    if not text:
+        return f"退出码 {result.returncode}"
+    return text[:400]
+
+
+def _run(args: list[str], timeout: float = _COMMAND_TIMEOUT) -> _ProcessResult:
+    try:
+        done = subprocess.run(
+            [_SCHTASKS, *args], capture_output=True, timeout=timeout,
+            creationflags=_NO_WINDOW, check=False,
+        )
+    except FileNotFoundError as exc:
+        raise AutostartError("找不到 Windows 任务计划程序（schtasks.exe），无法设置开机自启。") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise AutostartError("Windows 任务计划程序响应超时，请稍后重试。") from exc
+    except OSError as exc:
+        raise AutostartError(f"无法调用 Windows 任务计划程序：{exc}") from exc
+    return _ProcessResult(int(done.returncode), done.stdout or b"", done.stderr or b"")
+
+
+def parse_task_xml(xml_text: str, target: Optional[AutostartTarget] = None) -> AutostartStatus:
+    """读取 schtasks 导出的定义；只报告实际启用的登录触发与动作。"""
+    if not isinstance(xml_text, str):
+        xml_text = _decode(xml_text)
+    # schtasks /XML 的字节实际为当前控制台/UTF-8 编码，却可能声明 UTF-16。
+    # 已在 _decode 处理真实 UTF-16 BOM；这里仅解析 Unicode 字符串，不受声明影响。
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise AutostartError("Windows 返回了无法解析的开机自启任务定义。") from exc
+    if root.tag not in (_tag("Task"), "Task"):
+        raise AutostartError("Windows 返回的任务定义不是预期的任务计划格式。")
+    ns = {"t": TASK_NS}
+    enabled_text = root.findtext("./t:Settings/t:Enabled", default="true", namespaces=ns)
+    task_enabled = str(enabled_text).strip().lower() != "false"
+    trigger = root.find("./t:Triggers/t:LogonTrigger", ns)
+    trigger_enabled = trigger is not None and str(trigger.findtext("t:Enabled", default="true", namespaces=ns)).strip().lower() != "false"
+    command_node = root.find("./t:Actions/t:Exec/t:Command", ns)
+    command = (command_node.text or "").strip() if command_node is not None else ""
+    arguments = (root.findtext("./t:Actions/t:Exec/t:Arguments", default="", namespaces=ns) or "").strip()
+    points = command != ""
+    if target is not None and command:
+        points = (_norm_path(command) == _norm_path(target.command)
+                  and arguments == target.arguments.strip())
+    return AutostartStatus(
+        installed=True,
+        enabled=task_enabled and trigger_enabled and trigger is not None,
+        points_to_current=points,
+        command=command,
+        arguments=arguments,
+    )
+
+
+def get_autostart_status(target: Optional[AutostartTarget] = None) -> AutostartStatus:
+    """查询真实任务；任务不存在返回未安装，其它 schtasks 失败不误报为已启用。"""
+    if target is None:
+        target = current_target()
+    result = _run(["/Query", "/TN", TASK_NAME, "/XML", "ONE"])
+    if result.returncode != 0:
+        # 对当前用户任务的查询在不存在时返回非零；不把无法读取的未知任务误显示为开启。
+        return AutostartStatus(False, False, False)
+    return parse_task_xml(_decode(result.stdout), target)
+
+
+def _remove_task() -> None:
+    result = _run(["/Delete", "/TN", TASK_NAME, "/F"])
+    if result.returncode != 0:
+        # 可能已被用户/系统移除；以后续真实查询为准，不把“已不存在”误报为删除失败。
+        if not get_autostart_status().installed:
+            return
+        raise AutostartError(
+            "无法关闭开机自启。请确认以管理员身份运行本工具，然后重试。"
+            f" Windows 返回：{_detail(result)}"
+        )
+
+
+def set_autostart(enabled: bool, target: Optional[AutostartTarget] = None) -> AutostartStatus:
+    """启用/禁用开机自启，完成后重新读取系统任务并核对结果。"""
+    if target is None:
+        target = current_target()
+    if not enabled:
+        _remove_task()
+        status = get_autostart_status(target)
+        if status.installed:
+            raise AutostartError("已请求关闭开机自启，但系统任务仍存在，请稍后重试。")
+        return status
+
+    xml_text = build_task_xml(target, _current_user_name())
+    fd, path = tempfile.mkstemp(prefix="litewifi-autostart-", suffix=".xml")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(xml_text.encode("utf-16"))
+        result = _run(["/Create", "/TN", TASK_NAME, "/XML", path, "/F"])
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    if result.returncode != 0:
+        raise AutostartError(
+            "无法开启开机自启。请确认以管理员身份运行本工具，然后重试。"
+            f" Windows 返回：{_detail(result)}"
+        )
+    status = get_autostart_status(target)
+    if not status.is_active:
+        raise AutostartError("Windows 没有按预期启用登录自启任务，请重新打开本工具后再试。")
+    return status

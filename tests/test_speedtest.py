@@ -1,0 +1,292 @@
+"""测速核心离线测试：使用假的 Cloudflare 连接，不消耗真实流量。"""
+
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from core import speedtest
+from core.speedtest import (
+    SpeedTestCancelled, SpeedTestError, SpeedTestProgress, SpeedTestResult,
+    run_speed_test,
+)
+
+
+class FakeResponse:
+    def __init__(self, status=200, body=b""):
+        self.status = status
+        self._body = body
+
+    def read(self, amount=None):
+        if not self._body:
+            return b""
+        if amount is None or amount >= len(self._body):
+            data, self._body = self._body, b""
+            return data
+        data, self._body = self._body[:amount], self._body[amount:]
+        return data
+
+
+class FakeCloudflare:
+    """模拟延迟、下载与上传端点，并可只让指定线程失败。"""
+
+    def __init__(self, latency_status=200, download_status=200,
+                 upload_status=200, fail_download_slots=(),
+                 fail_upload_slots=(), download_body_bytes=131072):
+        self.latency_status = latency_status
+        self.download_status = download_status
+        self.upload_status = upload_status
+        self.fail_download_slots = set(fail_download_slots)
+        self.fail_upload_slots = set(fail_upload_slots)
+        self.download_body = b"d" * download_body_bytes
+        self.connections = []
+        self.requests = []
+        self.successful_uploads = 0
+        self.successful_download_responses = 0
+
+    def connect(self, *args, **kwargs):
+        connection = FakeConnection(self)
+        self.connections.append(connection)
+        return connection
+
+
+class FakeConnection:
+    def __init__(self, network):
+        self.network = network
+        self.closed = False
+        self.method = None
+        self.path = None
+        self.headers = None
+
+    def request(self, method, path, body=None, headers=None):
+        self.method = method
+        self.path = path
+        self.headers = dict(headers or {})
+        self.network.requests.append((method, path, self.headers))
+        if method == "POST":
+            assert len(body) == speedtest.UPLOAD_BLOCK_SIZE
+
+    @staticmethod
+    def _slot():
+        name = threading.current_thread().name
+        try:
+            return int(name.rsplit("-", 1)[-1])
+        except (ValueError, IndexError):
+            return -1
+
+    def getresponse(self):
+        network = self.network
+        if self.path == speedtest.LATENCY_PATH:
+            ok = 200 <= network.latency_status < 300
+            return FakeResponse(network.latency_status, b"x" if ok else b"")
+        if self.path == speedtest.DOWNLOAD_PATH:
+            slot = self._slot()
+            if slot in network.fail_download_slots:
+                raise ConnectionResetError("simulated download failure")
+            if 200 <= network.download_status < 300:
+                network.successful_download_responses += 1
+                return FakeResponse(network.download_status, network.download_body)
+            return FakeResponse(network.download_status)
+        if self.path == speedtest.UPLOAD_PATH:
+            slot = self._slot()
+            if slot in network.fail_upload_slots:
+                raise ConnectionResetError("simulated upload failure")
+            if 200 <= network.upload_status < 300:
+                network.successful_uploads += 1
+            return FakeResponse(network.upload_status)
+        raise AssertionError(f"unexpected path: {self.path}")
+
+    def close(self):
+        self.closed = True
+
+
+class FakeClock:
+    def __init__(self):
+        self.values = iter(())
+
+    def __call__(self):
+        return next(self.values)
+
+
+class LatencyConnection:
+    def __init__(self):
+        self.requests = []
+        self.closed = False
+
+    def request(self, method, path, **kwargs):
+        assert method == "GET"
+        assert path == "/__down?bytes=1"
+        self.requests.append((path, kwargs["headers"]))
+
+    def getresponse(self):
+        return FakeResponse()
+
+    def close(self):
+        self.closed = True
+
+
+class SpeedTestCoreTests(unittest.TestCase):
+    def test_mbps_conversion_uses_bits_and_decimal_megabits(self):
+        self.assertAlmostEqual(speedtest._megabits_per_second(25_000_000, 2.0), 100.0)
+        self.assertEqual(speedtest._megabits_per_second(0, 0), 0.0)
+        self.assertEqual(speedtest._megabits_per_second(1000, 0), 0.0)
+
+    def test_latency_is_median_of_five_https_requests_after_warmup(self):
+        connection = LatencyConnection()
+        clock = FakeClock()
+        # 每次样本由 perf_counter 前后各取一次：0.10、0.15、0.30、0.12、0.02 秒。
+        clock.values = iter([0.10, 0.20, 0.30, 0.45, 0.50, 0.80, 1.00, 1.12, 1.20, 1.22])
+        events = []
+        with patch.object(speedtest.http.client, "HTTPSConnection", return_value=connection) as ctor, \
+             patch.object(speedtest.time, "perf_counter", clock):
+            latency = speedtest._measure_latency(threading.Event(), events.append)
+        self.assertAlmostEqual(latency, 120.0)
+        # 一次预热不计入中位数，之后恰好五次样本；整个延迟阶段共用一个连接。
+        self.assertEqual(len(connection.requests), 6)
+        self.assertEqual(ctor.call_count, 1)
+        self.assertTrue(connection.closed)
+        self.assertIn(speedtest.USER_AGENT, connection.requests[0][1]["User-Agent"])
+        self.assertEqual(events[0].stage, "latency")
+        self.assertEqual(events[-1].percent, 10)
+        self.assertTrue(all(isinstance(event, SpeedTestProgress) for event in events))
+
+    def test_latency_http_error_is_reported_with_status(self):
+        connection = LatencyConnection()
+        original = connection.getresponse
+        connection.getresponse = lambda: FakeResponse(503, b"busy")
+        with patch.object(speedtest.http.client, "HTTPSConnection", return_value=connection):
+            with self.assertRaises(SpeedTestError) as caught:
+                speedtest._measure_latency(threading.Event(), None)
+        self.assertIn("HTTP 503", str(caught.exception))
+        self.assertIn("延迟测速失败", str(caught.exception))
+        self.assertTrue(connection.closed)
+
+    def _run_short(self, network):
+        events = []
+        with patch.object(speedtest.http.client, "HTTPSConnection", side_effect=network.connect), \
+             patch.object(speedtest, "DOWNLOAD_THREADS", 2), \
+             patch.object(speedtest, "UPLOAD_THREADS", 2), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", 0.08), \
+             patch.object(speedtest, "UPLOAD_DURATION", 0.06), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.005), \
+             patch.object(speedtest, "UPLOAD_BYTES_PER_THREAD", 1_000_000):
+            result = run_speed_test(on_progress=events.append)
+        return result, events
+
+    def test_full_test_reports_all_stages_and_monotonic_progress(self):
+        network = FakeCloudflare()
+        result, events = self._run_short(network)
+        self.assertIsInstance(result, SpeedTestResult)
+        self.assertGreater(result.latency_ms, 0.0)
+        self.assertGreater(result.download_mbps, 0.0)
+        self.assertGreater(result.upload_mbps, 0.0)
+        self.assertEqual(result.server, "Cloudflare")
+        self.assertEqual(events[-1].stage, "done")
+        self.assertEqual(events[-1].percent, 100)
+        self.assertEqual(events[-1].latency_ms, result.latency_ms)
+        self.assertEqual(events[-1].download_mbps, result.download_mbps)
+        self.assertEqual(events[-1].upload_mbps, result.upload_mbps)
+        percentages = [event.percent for event in events]
+        self.assertEqual(percentages, sorted(percentages))
+        self.assertTrue(all(0 <= value <= 100 for value in percentages))
+        self.assertTrue(all(event.stage in {"latency", "download", "upload", "done"} for event in events))
+        self.assertEqual(sum(event.stage == "done" for event in events), 1)
+        self.assertGreater(network.successful_download_responses, 0)
+        self.assertGreater(network.successful_uploads, 0)
+        self.assertTrue(all(conn.closed for conn in network.connections))
+        self.assertTrue(all(headers.get("User-Agent", "").startswith("LiteWifi/1.4")
+                            for _, _, headers in network.requests))
+
+    def test_download_partial_worker_failure_aggregates_successful_worker(self):
+        network = FakeCloudflare(fail_download_slots={0})
+        result, _ = self._run_short(network)
+        self.assertGreater(result.download_mbps, 0.0)
+        self.assertGreater(network.successful_download_responses, 0)
+
+    def test_upload_partial_worker_failure_aggregates_successful_workers(self):
+        network = FakeCloudflare(fail_upload_slots={0})
+        result, _ = self._run_short(network)
+        self.assertGreater(result.upload_mbps, 0.0)
+        self.assertGreater(network.successful_uploads, 0)
+        # 每轮 POST 256000 字节，达到 1000000 字节上限前最后一轮完成，共 4 次确认。
+        self.assertEqual(network.successful_uploads, 4)
+
+    def test_all_download_workers_failing_is_an_error_not_zero_result(self):
+        network = FakeCloudflare(fail_download_slots={0, 1}, fail_upload_slots={0, 1})
+        with self.assertRaises(SpeedTestError) as caught:
+            self._run_short(network)
+        self.assertIn("下载测速失败", str(caught.exception))
+        self.assertEqual(network.successful_uploads, 0)
+
+    def test_all_upload_workers_failing_is_an_error(self):
+        network = FakeCloudflare(fail_download_slots=(), fail_upload_slots={0, 1})
+        with self.assertRaises(SpeedTestError) as caught:
+            self._run_short(network)
+        self.assertIn("上传测速失败", str(caught.exception))
+
+    def test_http_429_download_is_reported_with_status(self):
+        network = FakeCloudflare(download_status=429)
+        with self.assertRaises(SpeedTestError) as caught:
+            self._run_short(network)
+        self.assertIn("HTTP 429", str(caught.exception))
+        self.assertIn("下载", str(caught.exception))
+
+    def test_http_503_upload_is_reported_with_status(self):
+        network = FakeCloudflare(upload_status=503)
+        with self.assertRaises(SpeedTestError) as caught:
+            self._run_short(network)
+        self.assertIn("HTTP 503", str(caught.exception))
+        self.assertIn("上传", str(caught.exception))
+
+    def test_cancel_before_start_makes_no_network_connection(self):
+        network = FakeCloudflare()
+        cancel = threading.Event()
+        cancel.set()
+        with patch.object(speedtest.http.client, "HTTPSConnection", side_effect=network.connect):
+            with self.assertRaises(SpeedTestCancelled):
+                run_speed_test(cancel_event=cancel)
+        self.assertEqual(network.connections, [])
+
+    def test_cancel_during_latency_stops_without_download_or_upload(self):
+        network = FakeCloudflare()
+        cancel = threading.Event()
+
+        def on_progress(progress):
+            if progress.stage == "latency" and "1/5" in progress.text:
+                cancel.set()
+
+        with patch.object(speedtest.http.client, "HTTPSConnection", side_effect=network.connect):
+            with self.assertRaises(SpeedTestCancelled):
+                run_speed_test(on_progress=on_progress, cancel_event=cancel)
+        self.assertFalse(any(path == speedtest.DOWNLOAD_PATH for _, path, _ in network.requests))
+        self.assertFalse(any(path == speedtest.UPLOAD_PATH for _, path, _ in network.requests))
+        self.assertTrue(all(conn.closed for conn in network.connections))
+
+    def test_cancel_during_download_joins_workers_and_never_returns_partial_result(self):
+        network = FakeCloudflare()
+        cancel = threading.Event()
+        seen_done = []
+
+        def on_progress(progress):
+            if progress.stage == "done":
+                seen_done.append(progress)
+            if progress.stage == "download" and progress.percent >= 10:
+                cancel.set()
+
+        with patch.object(speedtest.http.client, "HTTPSConnection", side_effect=network.connect), \
+             patch.object(speedtest, "DOWNLOAD_THREADS", 2), \
+             patch.object(speedtest, "UPLOAD_THREADS", 2), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", 0.5), \
+             patch.object(speedtest, "UPLOAD_DURATION", 0.3), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.005):
+            with self.assertRaises(SpeedTestCancelled):
+                run_speed_test(on_progress=on_progress, cancel_event=cancel)
+        self.assertEqual(seen_done, [])
+        leaked = [item.name for item in threading.enumerate() if item.name.startswith("LiteWifi-speed-")]
+        self.assertEqual(leaked, [])
+        self.assertFalse(any(path == speedtest.UPLOAD_PATH for _, path, _ in network.requests))
+        self.assertTrue(all(conn.closed for conn in network.connections))
+
+
+if __name__ == "__main__":
+    unittest.main()

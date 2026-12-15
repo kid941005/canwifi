@@ -1,8 +1,11 @@
 import sys
 import os
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 from PyQt6.QtGui import QIcon
 from gui.main_window import MainWindow
+from core.hotspot import hotspot_is_active
+from core.launcher import MUTEX_NAME, find_legacy_instances, terminate_legacy_instances
+from core.version import APP_TITLE
 import win32event
 import win32api
 import winerror
@@ -17,7 +20,7 @@ class ActivationMonitor(QThread):
     def __init__(self):
         super().__init__()
         self.running = True
-        
+
     def run(self):
         try:
             # 创建共享内存
@@ -61,40 +64,83 @@ def get_asset_path(relative_path):
 def exception_hook(exctype, value, traceback):
     print(f'An exception has occurred: {exctype.__name__}: {value}')
     sys.__excepthook__(exctype, value, traceback)  # 调用默认的异常处理
-    
+
 sys.excepthook = exception_hook
 
 def main():
-    # 创建一个全局互斥量
-    mutex_name = 'Global\\WiFiHotspotManagerMutex'
-    mutex = win32event.CreateMutex(None, False, mutex_name)
-    last_error = win32api.GetLastError()
-    
-    # 如果互斥量已存在，说明程序已经在运行
-    if last_error == winerror.ERROR_ALREADY_EXISTS:
-        win32api.CloseHandle(mutex)  # 关闭互斥量句柄
-        # 发送激活信号给现有实例
-        if send_activation_signal():
-            time.sleep(0.5)  # 等待一下让现有实例有时间响应
-        return
-
-    # 如果是新实例，继续运行
     app = QApplication(sys.argv)
-    
     icon_path = get_asset_path(os.path.join('assets', 'icon.ico'))
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
-    
+
+    # 创建一个全局互斥量
+    mutex = win32event.CreateMutex(None, False, MUTEX_NAME)
+    last_error = win32api.GetLastError()
+
+    if last_error == winerror.ERROR_ALREADY_EXISTS:
+        win32api.CloseHandle(mutex)  # 关闭本次打开的互斥量句柄
+        mutex = None
+        legacy = find_legacy_instances(sys.executable)
+        if not legacy:
+            # 同一版本已在运行：只激活它，不干预其热点。
+            if send_activation_signal():
+                time.sleep(0.5)
+            return 0
+
+        state = hotspot_is_active()
+        if state is True:
+            QMessageBox.warning(
+                None, f'{APP_TITLE} · 旧版仍在共享热点',
+                '检测到旧版 LiteWifi 正在运行，且热点仍处于开启状态。\n\n'
+                '请先在旧版窗口中关闭热点，并从系统托盘退出旧版，然后重新运行本版本。\n'
+                '为避免中断正在使用热点的设备，本次没有自动关闭旧版。',
+            )
+            return 2
+        if state is not False:
+            QMessageBox.warning(
+                None, f'{APP_TITLE} · 检测到旧版',
+                '检测到旧版 LiteWifi 仍在运行，但暂时无法确认它是否正在共享热点。\n\n'
+                '请关闭旧版中的热点并从系统托盘退出旧版，然后重新运行本版本。',
+            )
+            return 3
+
+        # 旧版的同一次发布使用了相同的互斥量，但新程序启动时只会激活旧程序，
+        # 导致用户一直看到旧版本。热点已确认关闭时，结束已核对的空闲旧进程，
+        # 然后由当前版本自己取得互斥量。热点开启或无法确认时绝不做这一步。
+        if not terminate_legacy_instances(legacy):
+            QMessageBox.warning(
+                None, f'{APP_TITLE} · 无法关闭旧版',
+                '检测到旧版 LiteWifi，但无法自动关闭（可能权限不足或旧版仍在处理操作）。\n\n'
+                '请在任务管理器中结束旧版，或从系统托盘退出旧版，然后重新运行本版本。',
+            )
+            return 4
+
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            mutex = win32event.CreateMutex(None, False, MUTEX_NAME)
+            if win32api.GetLastError() != winerror.ERROR_ALREADY_EXISTS:
+                break
+            win32api.CloseHandle(mutex)
+            mutex = None
+            time.sleep(0.15)
+        if mutex is None:
+            QMessageBox.warning(
+                None, f'{APP_TITLE} · 旧版尚未退出',
+                '已请求旧版退出，但它仍未释放单实例锁。请稍等几秒后重新运行本版本；'
+                '若仍失败，请从系统托盘退出旧版。',
+            )
+            return 5
+
     window = MainWindow()
-    window.setWindowTitle("WiFi热点管理工具")
-    
+    window.setWindowTitle(APP_TITLE)
+
     # 创建并启动激活监控器
     monitor = ActivationMonitor()
     monitor.activation_requested.connect(window.activate_from_tray)
     monitor.start()
-    
+
     window.show()
-    
+
     # 在程序退出时清理资源
     try:
         result = app.exec()
@@ -105,4 +151,4 @@ def main():
     sys.exit(result)
 
 if __name__ == "__main__":
-    main() 
+    main()

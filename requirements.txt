@@ -9,3 +9,9 @@ PyQt6_sip==13.8.0
 pywin32==308
 pywin32-ctypes==0.2.3
 setuptools==78.1.1
+winrt-runtime==4.2.1
+winrt-Windows.Devices.WiFi==4!10.0.28000.3231
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Networking.Connectivity==4!10.0.28000.3231
+winrt-Windows.Networking.NetworkOperators==4!10.0.28000.3231

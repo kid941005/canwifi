@@ -6,13 +6,18 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets/icon.ico', 'assets')],
+    datas=[
+        ('assets/icon.ico', 'assets'),
+        ('assets/chevron_down.png', 'assets'),
+        ('assets/check.png', 'assets'),
+    ],
     hiddenimports=['PyQt6.QtCore', 'PyQt6.QtGui', 'PyQt6.QtWidgets'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        'tkinter', 'unittest', 'email', 'html', 'http', 'xml',
+        # http.client 与 email.parser 是测速请求和 HTTP 响应解析的运行时依赖。
+        'tkinter', 'unittest', 'html',
         'pydoc', 'doctest', 'pip', 'setuptools', 'PIL', 
         'numpy', 'pandas', 'scipy', 'matplotlib', 'PyQt6.QtNetwork',
         'PyQt6.QtMultimedia', 'PyQt6.QtDBus', 'PyQt6.QtWebEngine',
@@ -20,8 +25,9 @@ a = Analysis(
         'PyQt6.QtPositioning', 'cryptography', 'lib2to3',
         '_decimal', 'win32com', 'pythoncom', 'pywintypes',
         'pkg_resources', 'IPython', 'jedi', 'colorama',
-        'asyncio', 'concurrent', 'distutils', 'logging', 'multiprocessing',
-        'pdb', 'pickle', 'tty', 'webbrowser', 'xml', 'xmlrpc',
+        # WinRT 的异步投影依赖 asyncio，而 asyncio 又依赖 concurrent 和 logging。
+        'distutils', 'multiprocessing',
+        'pdb', 'pickle', 'tty', 'webbrowser', 'xmlrpc',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
@@ -62,7 +68,9 @@ exe = EXE(
     name='WiFi热点管理工具',
     debug=False,
     bootloader_ignore_signals=False,
-    strip=True,
+    # strip=True 会把 python312.dll 裁掉约 10 KB，导致打包后的 EXE 启动时
+    # 加载 Python DLL 失败（Windows 弹窗/直接退出）。保留未裁剪的运行时。
+    strip=False,
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
