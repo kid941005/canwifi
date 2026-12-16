@@ -1,4 +1,4 @@
-"""Windows 登录自启：管理一个指向当前 LiteWifi 的当前用户任务计划。
+"""Windows 登录自启：管理一个指向当前 canwifi 的当前用户任务计划。
 
 自启只负责在用户登录后打开应用，不代替用户开启热点；热点仍由 Windows
 移动热点接口按需启停。任务以 HighestAvailable 运行，因此打包版在登录自启
@@ -22,10 +22,11 @@ except ImportError:  # 模块只在 Windows 运行；缺失时在真正读写任
     win32api = None
 
 
+# 保留旧任务标识，避免从旧版升级后同时出现两条登录启动任务。
 TASK_NAME = "LiteWifi Autostart"
 LOGON_DELAY = "PT5S"
 TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
-TASK_DESCRIPTION = "登录 Windows 后自动启动 LiteWifi 热点管理工具（不自动开启热点）"
+TASK_DESCRIPTION = "登录 Windows 后自动启动 canwifi 热点管理工具（不自动开启热点）"
 
 _SCHTASKS = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "schtasks.exe")
 _COMMAND_TIMEOUT = 20.0
@@ -266,7 +267,7 @@ def set_autostart(enabled: bool, target: Optional[AutostartTarget] = None) -> Au
         return status
 
     xml_text = build_task_xml(target, _current_user_name())
-    fd, path = tempfile.mkstemp(prefix="litewifi-autostart-", suffix=".xml")
+    fd, path = tempfile.mkstemp(prefix="canwifi-autostart-", suffix=".xml")
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(xml_text.encode("utf-16"))

@@ -91,7 +91,7 @@ def main():
         if state is True:
             QMessageBox.warning(
                 None, f'{APP_TITLE} · 旧版仍在共享热点',
-                '检测到旧版 LiteWifi 正在运行，且热点仍处于开启状态。\n\n'
+                '检测到旧版 canwifi 正在运行，且热点仍处于开启状态。\n\n'
                 '请先在旧版窗口中关闭热点，并从系统托盘退出旧版，然后重新运行本版本。\n'
                 '为避免中断正在使用热点的设备，本次没有自动关闭旧版。',
             )
@@ -99,7 +99,7 @@ def main():
         if state is not False:
             QMessageBox.warning(
                 None, f'{APP_TITLE} · 检测到旧版',
-                '检测到旧版 LiteWifi 仍在运行，但暂时无法确认它是否正在共享热点。\n\n'
+                '检测到旧版 canwifi 仍在运行，但暂时无法确认它是否正在共享热点。\n\n'
                 '请关闭旧版中的热点并从系统托盘退出旧版，然后重新运行本版本。',
             )
             return 3
@@ -110,7 +110,7 @@ def main():
         if not terminate_legacy_instances(legacy):
             QMessageBox.warning(
                 None, f'{APP_TITLE} · 无法关闭旧版',
-                '检测到旧版 LiteWifi，但无法自动关闭（可能权限不足或旧版仍在处理操作）。\n\n'
+                '检测到旧版 canwifi，但无法自动关闭（可能权限不足或旧版仍在处理操作）。\n\n'
                 '请在任务管理器中结束旧版，或从系统托盘退出旧版，然后重新运行本版本。',
             )
             return 4

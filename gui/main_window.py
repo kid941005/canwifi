@@ -6,7 +6,7 @@ from PyQt6.QtCore import Qt, QSettings, QTimer, QSize, QThread, pyqtSignal
 from PyQt6.QtGui import QIcon, QAction, QPainter, QColor, QPixmap, QImage, QFont, QPalette
 import os
 import sys
-from core.hotspot import HotspotManager
+from core.hotspot import HotspotManager, HotspotError, normalize_mac_address
 from core import autostart
 from core.version import APP_TITLE, APP_VERSION
 from gui.styles import MAIN_STYLE
@@ -20,7 +20,7 @@ class HotspotWorker(QThread):
     succeeded = pyqtSignal()
     failed = pyqtSignal(str)
 
-    def __init__(self, manager, action, ssid="", passphrase="", adapter_id=None, band=None):
+    def __init__(self, manager, action, ssid="", passphrase="", adapter_id=None, band=None, ssid_24=None, custom_mac=None):
         super().__init__()
         self.manager = manager
         self.action = action
@@ -28,11 +28,13 @@ class HotspotWorker(QThread):
         self.passphrase = passphrase
         self.adapter_id = adapter_id
         self.band = band
+        self.ssid_24 = ssid_24
+        self.custom_mac = custom_mac
 
     def run(self):
         try:
             if self.action == "start":
-                self.manager.create_hotspot(self.ssid, self.passphrase, self.adapter_id, self.band)
+                self.manager.create_hotspot(self.ssid, self.passphrase, self.adapter_id, self.band, self.ssid_24, self.custom_mac)
             else:
                 self.manager.stop_hotspot()
         except Exception as exc:
@@ -122,6 +124,8 @@ class MainWindow(QMainWindow):
         self._autostart_requested = None
         self._autostart_error = None
         self._speedtest_dialog = None
+        self._close_retry_needed = False
+        self._stopping_custom_mac = False
         
         # 创建系统托盘
         self.setup_tray()
@@ -238,7 +242,7 @@ class MainWindow(QMainWindow):
         event.ignore()  # 忽略关闭事件
         self.hide()     # 隐藏窗口
         self.tray_icon.showMessage(
-            "WiFi热点管理工具",
+            APP_TITLE,
             "已最小化到系统托盘，双击图标可以重新打开窗口。",
             QSystemTrayIcon.MessageIcon.Information,
             2000
@@ -303,28 +307,57 @@ class MainWindow(QMainWindow):
             if len(ssid.strip()) < 1 or len(ssid) > 32:
                 QMessageBox.warning(self, "输入有误", "热点名称须为 1–32 个字符。")
                 return
+            separate_names = self.separate_ssid_checkbox.isChecked()
+            ssid_24 = self.ssid_24_input.text() if separate_names else None
+            if ssid_24 is not None and (len(ssid_24.strip()) < 1 or len(ssid_24) > 32):
+                QMessageBox.warning(self, "输入有误", "2.4 GHz 热点名称须为 1–32 个字符。")
+                return
+            if ssid_24 is not None and ssid_24 == ssid:
+                QMessageBox.warning(self, "输入有误", "5 GHz 与 2.4 GHz 热点名称不能相同；请为其中一个频段使用不同的名称。")
+                return
             if (len(passphrase) < 8 or len(passphrase) > 63 or
                     not passphrase.isascii() or not passphrase.isprintable()):
                 QMessageBox.warning(self, "输入有误", "热点密码须为 8–63 位英文字母、数字或英文符号。")
                 return
 
-            self._start_task("start", ssid, passphrase, adapter.id, self.band_combo.currentData() or "auto")
+            custom_mac = None
+            if self.custom_mac_checkbox.isChecked():
+                try:
+                    custom_mac = normalize_mac_address(self.mac_input.text())
+                except HotspotError as exc:
+                    QMessageBox.warning(self, "输入有误", str(exc))
+                    self.mac_input.setFocus()
+                    self.mac_input.selectAll()
+                    return
+                # 在界面里显示规范化地址；后端仍会再次校验。
+                self.mac_input.setText(custom_mac)
+            self._start_task("start", ssid, passphrase, adapter.id, self.band_combo.currentData() or "auto", ssid_24, custom_mac)
         else:
             self._start_task("stop")
 
-    def _start_task(self, action, ssid=None, passphrase=None, adapter_id=None, band=None):
+    def _start_task(self, action, ssid=None, passphrase=None, adapter_id=None, band=None, ssid_24=None, custom_mac=None):
         self.is_processing = True
         self._task_action = action
         self._task_succeeded = False
         if action == "start":
+            self._close_retry_needed = False
+            self._stopping_custom_mac = False
+        else:
+            # 还原失败时后端会保留管理器状态，可再次点击关闭重试。
+            self._stopping_custom_mac = bool(getattr(self.hotspot, "_mac_backup", None))
+        if action == "start":
             self.start_button.setText("正在启动热点…")
-            self._set_status_display("busy", "正在启动", "正在准备热点", "正在设置频段和网卡，完成后即可共享网络。")
+            if band == "auto":
+                subtitle = "优先在 5 GHz 启动并实测；如果失败，会自动清理并回退到 2.4 GHz，请稍候。"
+            else:
+                subtitle = "正在设置所选频段和网卡，完成后即可共享网络。"
+            self._set_status_display("busy", "正在启动", "正在准备热点", subtitle)
         else:
             self.start_button.setText("正在停止热点…")
             self._set_status_display("busy", "正在停止", "正在关闭热点", "等待 Windows 释放承载网络，请稍候。")
         self._update_controls()
 
-        worker = HotspotWorker(self.hotspot, action, ssid or "", passphrase or "", adapter_id, band)
+        worker = HotspotWorker(self.hotspot, action, ssid or "", passphrase or "", adapter_id, band, ssid_24, custom_mac)
         worker.succeeded.connect(self._on_task_succeeded)
         worker.failed.connect(self._on_task_failed)
         worker.finished.connect(self._on_task_finished)
@@ -333,17 +366,31 @@ class MainWindow(QMainWindow):
 
     def _on_task_succeeded(self):
         self._task_succeeded = True
+        self._close_retry_needed = False
         if self._task_action == "start":
             self._sync_hotspot_ui()
             self.save_settings()
             adapter = next((item for item in self.adapters if item.id == self.hotspot.adapter_id), None)
             location = adapter.display_name if adapter else "所选网卡"
             band_text = self._band_description()
-            message = f"热点已在 {location} 上开启" + (f"（{band_text}）。" if band_text else "。")
+            if getattr(self.hotspot, "fallback_from", None):
+                message = f"5 GHz 启动未成功，已自动回退。热点已在 {location} 上开启（{band_text}）。"
+            else:
+                message = f"热点已在 {location} 上开启" + (f"（{band_text}）。" if band_text else "。")
+            active_ssid = getattr(self.hotspot, "ssid", None)
+            if active_ssid:
+                message += f"\n当前热点名称：{active_ssid}"
             if self.hotspot.driver_mode_changed:
-                message += "\n已切换热点网卡的驱动频段模式并重新加载驱动（重启了该网卡），随后独立扫描确认了实际频段。"
+                message += "\n已按频段调整驱动并重新加载热点网卡"
+                message += "，随后独立扫描确认了实际频段。" if getattr(self.hotspot, "actual_band", None) else "。"
             if self.hotspot.dns_repaired:
                 message += "\n已自动重置 Windows 网络共享服务，修复 DNS 解析异常。"
+            if getattr(self.hotspot, "custom_mac", None):
+                actual_bssid = getattr(self.hotspot, "actual_bssid", None)
+                if actual_bssid:
+                    message += f"\n实测热点 BSSID：{actual_bssid}"
+                else:
+                    message += "\n已请求自定义热点 MAC，但未获得独立实测的 BSSID。"
             self.tray_icon.showMessage(
                 "WiFi热点已开启", message,
                 QSystemTrayIcon.MessageIcon.Information,
@@ -353,13 +400,15 @@ class MainWindow(QMainWindow):
             self._sync_hotspot_ui()
             self.tray_icon.showMessage(
                 "WiFi热点已关闭",
-                "热点服务已停止运行",
+                "热点服务已停止运行，热点网卡 MAC 设置已还原" if self._stopping_custom_mac else "热点服务已停止运行",
                 QSystemTrayIcon.MessageIcon.Information,
                 3000
             )
+            self._stopping_custom_mac = False
 
     def _on_task_failed(self, message):
         self._task_succeeded = False
+        self._close_retry_needed = bool(self._task_action == "stop" and self.hotspot.is_running)
         self._sync_hotspot_ui(failed=not self.hotspot.is_running)
         QMessageBox.warning(self, "热点操作失败", message or "未知错误")
 
@@ -438,6 +487,48 @@ class MainWindow(QMainWindow):
         if self.is_processing or self.hotspot.is_running:
             return
         self.settings.setValue("hotspot_band", self.band_combo.currentData() or "auto")
+
+    def on_separate_ssid_toggled(self, checked):
+        """切换独立名称设置；运行期间由 _update_controls 禁用，不中途改热点。"""
+        if self.is_processing or self.hotspot.is_running:
+            return
+        self._apply_ssid_mode(bool(checked))
+        self.settings.setValue("hotspot_separate_ssids", bool(checked))
+
+    def _apply_ssid_mode(self, separate):
+        separate = bool(separate)
+        self.ssid_label.setText("5 GHz 热点名称" if separate else "热点名称")
+        self.ssid_input.setPlaceholderText("输入 5 GHz 热点名称" if separate else "输入热点名称")
+        self.ssid_input.setToolTip("自动回退到 2.4 GHz 时会改用下方的 2.4 GHz 名称。" if separate else "")
+        self.ssid_24_section.setVisible(separate)
+        # 独立的 2.4 GHz 名称多一行；不使用可滚动表单，窗口随内容增高。
+        self._apply_window_height()
+
+    def on_custom_mac_toggled(self, checked):
+        """展开/收起高级 MAC 输入；只在空闲时允许更改，运行中不碰网卡。"""
+        if self.is_processing or self.hotspot.is_running:
+            self.custom_mac_checkbox.blockSignals(True)
+            self.custom_mac_checkbox.setChecked(not checked)
+            self.custom_mac_checkbox.blockSignals(False)
+            return
+        self._apply_mac_mode(bool(checked))
+        self._update_controls()
+        if checked:
+            self.mac_input.setFocus()
+
+    def _apply_window_height(self):
+        """默认沿用紧凑布局；启用高级 MAC 输入时才增高窗口以显示提示。"""
+        height = 800 if self.separate_ssid_checkbox.isChecked() else 720
+        if self.custom_mac_checkbox.isChecked():
+            height += 104
+        self.setFixedHeight(height)
+
+    def _apply_mac_mode(self, enabled):
+        enabled = bool(enabled)
+        self.mac_section.setVisible(enabled)
+        self.mac_input.setEnabled(enabled and not self.is_processing and not self.hotspot.is_running)
+        self.mac_input.setPlaceholderText("例如 02:1A:2B:3C:4D:5E" if enabled else "勾选后填写固定 MAC")
+        self._apply_window_height()
 
     def on_autostart_toggled(self, checked):
         """用户勾选/取消时，后台更新当前用户的任务计划；不操作热点。"""
@@ -538,13 +629,20 @@ class MainWindow(QMainWindow):
         self.band_combo.setEnabled(editable)
         self.refresh_button.setEnabled(editable)
         self.ssid_input.setEnabled(editable)
+        self.separate_ssid_checkbox.setEnabled(editable)
+        self.ssid_24_input.setEnabled(editable)
+        self.custom_mac_checkbox.setEnabled(editable)
+        self.mac_input.setEnabled(editable and self.custom_mac_checkbox.isChecked())
         self.password_input.setEnabled(editable)
         self.toggle_password_btn.setEnabled(editable)
         self.input_container.setEnabled(editable)
         _set_dynamic_property(self.input_container, "focused",
                               self.input_container.isEnabled() and self.password_input.hasFocus())
         if not busy:
-            self.start_button.setText("关闭热点" if running else "开启热点")
+            if running and self._close_retry_needed:
+                self.start_button.setText("重试关闭热点")
+            else:
+                self.start_button.setText("关闭热点" if running else "开启热点")
         self.start_button.setEnabled(not busy and (running or (selected is not None and not selected.is_uplink)))
         if hasattr(self, "toggle_action"):
             self.toggle_action.setEnabled(not busy)
@@ -553,7 +651,11 @@ class MainWindow(QMainWindow):
     def _update_adapter_hint(self):
         if self.is_processing:
             if self._task_action == "start":
-                self._set_adapter_hint("正在按所选频段设置并重新加载热点网卡驱动，随后会独立扫描实测频段；请稍候…", "warning")
+                if (self.band_combo.currentData() or "auto") == "auto":
+                    text = "正在设置网卡并优先尝试 5 GHz；失败会自动清理并回退到 2.4 GHz，请稍候…"
+                else:
+                    text = "正在按所选频段设置并重新加载热点网卡驱动，随后会独立扫描实测频段；请稍候…"
+                self._set_adapter_hint(text, "warning")
             else:
                 self._set_adapter_hint("正在停止热点，请稍候…", "warning")
             return
@@ -561,15 +663,34 @@ class MainWindow(QMainWindow):
             self._set_adapter_hint(f"无法读取网卡：{self._adapters_error}", "error")
             return
         if self.hotspot.is_running:
+            if self._close_retry_needed:
+                self._set_adapter_hint("关闭操作未完成。请根据刚才的错误提示处理后，再次点击“重试关闭热点”完成清理并还原热点网卡设置。", "error")
+                return
             selected = next((item for item in self.adapters if item.id == self.hotspot.adapter_id), self._selected_adapter())
             band_text = self._band_description()
             state = f"热点在 {selected.display_name} 上运行" if selected is not None else "热点正在运行"
-            hint = state + (f"（{band_text}）" if band_text else "") + "，共享当前网络。"
+            fallback_from = getattr(self.hotspot, "fallback_from", None)
+            if fallback_from:
+                hint = "5 GHz 启动未成功，已自动回退。" + state + (f"（{band_text}）" if band_text else "") + "，共享当前网络。"
+                reason = (getattr(self.hotspot, "fallback_reason", "") or "").strip()
+                tooltip = f"5 GHz 尝试失败的原因：\n{reason}" if reason else "已从 5 GHz 自动回退到 2.4 GHz。"
+                tone = "warning"
+            else:
+                hint = state + (f"（{band_text}）" if band_text else "") + "，共享当前网络。"
+                tooltip = ""
+                tone = "running"
             if self.hotspot.driver_mode_changed:
                 hint += " 已重载网卡驱动并确认频段。"
             if self.hotspot.dns_repaired:
                 hint += " 已重置共享服务并修复 DNS。"
-            self._set_adapter_hint(hint, "running")
+            custom_mac = getattr(self.hotspot, "custom_mac", None)
+            if custom_mac:
+                actual_bssid = getattr(self.hotspot, "actual_bssid", None)
+                if actual_bssid:
+                    hint += f" 实测 BSSID：{actual_bssid}。"
+                else:
+                    hint += f" 已请求自定义 MAC：{custom_mac}；实际 BSSID 未独立实测。"
+            self._set_adapter_hint(hint, tone, tooltip)
             return
         if not self.adapters:
             self._set_adapter_hint("未找到可用的 Wi-Fi 网卡。请连接 USB Wi-Fi 网卡后点击“刷新网卡”。", "warning")
@@ -585,8 +706,9 @@ class MainWindow(QMainWindow):
         else:
             self._set_adapter_hint(f"将使用 {selected.display_name} 发射热点，并共享电脑当前的互联网连接。", "muted")
 
-    def _set_adapter_hint(self, text, tone):
+    def _set_adapter_hint(self, text, tone, tooltip=""):
         self.adapter_hint_label.setText(text)
+        self.adapter_hint_label.setToolTip(tooltip)
         _set_dynamic_property(self.adapter_hint_label, "tone", tone)
 
     def _set_status_display(self, state, status_text, title, subtitle):
@@ -599,25 +721,45 @@ class MainWindow(QMainWindow):
 
     def _band_description(self):
         """把请求频段与独立扫描结果区分开，没有实测证据时不声称已验证。"""
-        labels = {"2.4": "2.4 GHz", "5": "5 GHz", "6": "6 GHz", "auto": "自动频段"}
-        requested = labels.get(self.hotspot.band, "")
+        labels = {"2.4": "2.4 GHz", "5": "5 GHz", "6": "6 GHz"}
+        requested = self.hotspot.band
         actual = labels.get(getattr(self.hotspot, "actual_band", None), "")
-        if actual and self.hotspot.band == "auto":
-            return f"自动频段，实测 {actual}"
-        if actual and actual == requested:
+        effective = getattr(self.hotspot, "effective_band", None)
+        if requested == "auto":
+            if actual:
+                return f"{actual}，已独立扫描实测确认"
+            if getattr(self.hotspot, "fallback_from", None):
+                return "已回退到 2.4 GHz（未独立实测）"
+            if effective == "5":
+                return "5 GHz 优先（未独立实测）"
+            return "5 GHz 优先（失败回退 2.4 GHz）"
+        requested_label = labels.get(requested, "")
+        if actual and actual == requested_label:
             return f"{actual}，已独立扫描实测确认"
-        return requested
+        return requested_label
 
     def _sync_hotspot_ui(self, failed=False):
         """把后端状态映射到按钮、托盘动作与状态主视觉。"""
         if self.hotspot.is_running:
-            self.start_button.setText("关闭热点")
+            self.start_button.setText("重试关闭热点" if self._close_retry_needed else "关闭热点")
             _set_dynamic_property(self.start_button, "variant", "danger")
             self.start_button.setIcon(self.svg_to_icon(self.power_off_svg.replace("#FF5252", "#FFFFFF")))
             self.start_button.setIconSize(QSize(19, 19))
-            self.toggle_action.setText("关闭热点")
+            self.toggle_action.setText("重试关闭热点" if self._close_retry_needed else "关闭热点")
             self.toggle_action.setIcon(self.svg_to_icon(self.power_off_svg))
-            self._set_status_display("running", "运行中", "正在共享网络", "热点已开启；可最小化到系统托盘，网络会继续共享。")
+            if self._close_retry_needed:
+                self._set_status_display("error", "关闭未完成", "热点尚未完全关闭", "驱动或 MAC 设置可能尚未恢复；请根据刚才的提示处理后重试。")
+            elif getattr(self.hotspot, "fallback_from", None):
+                actual = {"5": "5 GHz", "2.4": "2.4 GHz"}.get(getattr(self.hotspot, "actual_band", None), "2.4 GHz")
+                subtitle = "5 GHz 启动未成功，已自动回退；热点正在运行，可最小化到系统托盘。"
+                if getattr(self.hotspot, "custom_mac", None) and getattr(self.hotspot, "actual_bssid", None):
+                    subtitle = f"5 GHz 未成功，已回退；实测 BSSID：{self.hotspot.actual_bssid}。"
+                self._set_status_display("warning", "已回退", f"已在 {actual} 上共享", subtitle)
+            else:
+                subtitle = "热点已开启；可最小化到系统托盘，网络会继续共享。"
+                if getattr(self.hotspot, "custom_mac", None) and getattr(self.hotspot, "actual_bssid", None):
+                    subtitle = f"实测 BSSID：{self.hotspot.actual_bssid}；可最小化到系统托盘。"
+                self._set_status_display("running", "运行中", "正在共享网络", subtitle)
         else:
             self.start_button.setText("开启热点")
             _set_dynamic_property(self.start_button, "variant", "primary")
@@ -652,11 +794,11 @@ class MainWindow(QMainWindow):
         brand_text_layout = QVBoxLayout()
         brand_text_layout.setContentsMargins(0, 0, 0, 0)
         brand_text_layout.setSpacing(0)
-        brand_title = QLabel("LiteWifi")
-        brand_title.setObjectName("brandTitle")
+        self.brand_title = QLabel("canwifi")
+        self.brand_title.setObjectName("brandTitle")
         brand_subtitle = QLabel("随手热点 · 网络工具")
         brand_subtitle.setObjectName("brandSubtitle")
-        brand_text_layout.addWidget(brand_title)
+        brand_text_layout.addWidget(self.brand_title)
         brand_text_layout.addWidget(brand_subtitle)
         version_badge = QLabel(f"v{APP_VERSION}")
         version_badge.setObjectName("versionBadge")
@@ -775,13 +917,13 @@ class MainWindow(QMainWindow):
         self.band_combo.setObjectName("bandCombo")
         self.band_combo.setFixedHeight(46)
         self.band_combo.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.band_combo.addItem("5 GHz（推荐）", "5")
-        self.band_combo.addItem("自动（由 Windows 选择）", "auto")
-        self.band_combo.addItem("2.4 GHz（兼容性更好）", "2.4")
+        self.band_combo.addItem("5 GHz 优先（失败回退 2.4 GHz）", "auto")
+        self.band_combo.addItem("仅 5 GHz（不回退）", "5")
+        self.band_combo.addItem("仅 2.4 GHz（不回退）", "2.4")
         self.band_combo.setToolTip(
-            "5 GHz 更快、干扰更少。选择固定的 5 GHz 或 2.4 GHz 时，LiteWifi 会切换热点网卡的驱动频段模式，"
-            "并重新加载驱动（重启该网卡，通常需要十几到二十余秒），再用另一张 Wi-Fi 网卡实测确认实际频段；"
-            "不支持 5 GHz 热点时请改选 2.4 GHz。"
+            "“5 GHz 优先”先在 5 GHz 完整启动并实测；若驱动、启动、DNS 或实际频段校验失败，会清理这次尝试，"
+            "再自动改用 2.4 GHz 重新启动。\n仅 5 GHz / 仅 2.4 GHz 不会回退。切换固定频段会调整热点网卡的驱动频段模式"
+            "并重载网卡（通常需要十几到二十余秒）。这是单频工作模式，不会同时发射两个频段。"
         )
         self.band_combo.currentIndexChanged.connect(self.on_band_changed)
 
@@ -796,8 +938,8 @@ class MainWindow(QMainWindow):
 
         # 凭据输入：名称与密码并排，节省纵向空间并让两项权重一致。
         placeholder_color = QColor("#94A3B8")
-        ssid_label = QLabel("热点名称")
-        ssid_label.setObjectName("fieldLabel")
+        self.ssid_label = QLabel("热点名称")
+        self.ssid_label.setObjectName("fieldLabel")
         self.ssid_input = QLineEdit()
         self.ssid_input.setObjectName("ssidInput")
         self.ssid_input.setPlaceholderText("输入热点名称")
@@ -809,7 +951,7 @@ class MainWindow(QMainWindow):
         ssid_section_layout = QVBoxLayout(ssid_section)
         ssid_section_layout.setContentsMargins(0, 0, 0, 0)
         ssid_section_layout.setSpacing(5)
-        ssid_section_layout.addWidget(ssid_label)
+        ssid_section_layout.addWidget(self.ssid_label)
         ssid_section_layout.addWidget(self.ssid_input)
 
         password_label = QLabel("密码")
@@ -858,7 +1000,82 @@ class MainWindow(QMainWindow):
         credentials_row.addWidget(ssid_section, 1)
         credentials_row.addWidget(password_section, 1)
         control_layout.addLayout(credentials_row)
+        control_layout.addSpacing(9)
+
+        # 两个频段各用独立名称；仍是单射频单频广播，不暗示两个频段同时发射。
+        self.separate_ssid_checkbox = QCheckBox("2.4 GHz 使用单独名称（每次仅广播一个频段）")
+        self.separate_ssid_checkbox.setObjectName("separateSsidCheckBox")
+        self.separate_ssid_checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.separate_ssid_checkbox.setToolTip(
+            "不勾选：所有频段使用同一个热点名称。\n勾选：5 GHz 使用上方名称，2.4 GHz 使用下方名称；两者共用密码。"
+            "\n每次只广播成功频段的一个名称，不会同时发射 5 GHz 和 2.4 GHz；自动回退到 2.4 GHz 时使用 2.4 GHz 的名称。"
+        )
+        self.separate_ssid_checkbox.toggled.connect(self.on_separate_ssid_toggled)
+
+        # 可选高级项：默认收起，不占用已经紧凑的窗口高度。
+        mac_tooltip = (
+            "只修改所选热点网卡发射的热点（BSSID），不会伪装用于上网的 Wi-Fi 网卡。\n"
+            "手动填写一个单播 MAC 地址；Windows 的 Wi-Fi Direct 虚拟热点可能按驱动规则派生为另一个地址。\n"
+            "本工具会用另一张 Wi-Fi 网卡独立扫描，只有实测 BSSID 等于输入地址，或等于系统为所选网卡在本次设置后新报告的派生地址，才判定成功。\n"
+            "停止或启动失败时会还原热点网卡原 NetworkAddress 并重启该网卡；需要管理员权限，取决于驱动是否支持。"
+        )
+        self.custom_mac_checkbox = QCheckBox("伪装热点 MAC")
+        self.custom_mac_checkbox.setObjectName("customMacCheckBox")
+        self.custom_mac_checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.custom_mac_checkbox.setToolTip(mac_tooltip)
+        self.custom_mac_checkbox.toggled.connect(self.on_custom_mac_toggled)
+        advanced_row = QHBoxLayout()
+        advanced_row.setContentsMargins(0, 0, 0, 0)
+        advanced_row.setSpacing(8)
+        advanced_row.addWidget(self.separate_ssid_checkbox)
+        advanced_row.addStretch(1)
+        advanced_row.addWidget(self.custom_mac_checkbox)
+        control_layout.addLayout(advanced_row)
+
+        self.ssid_24_section = QWidget()
+        ssid_24_layout = QVBoxLayout(self.ssid_24_section)
+        ssid_24_layout.setContentsMargins(0, 0, 0, 0)
+        ssid_24_layout.setSpacing(5)
+        ssid_24_label = QLabel("2.4 GHz 热点名称")
+        ssid_24_label.setObjectName("fieldLabel")
+        self.ssid_24_input = QLineEdit()
+        self.ssid_24_input.setObjectName("ssid24Input")
+        self.ssid_24_input.setPlaceholderText("输入 2.4 GHz 热点名称")
+        self.ssid_24_input.setFixedHeight(46)
+        ssid_24_palette = self.ssid_24_input.palette()
+        ssid_24_palette.setColor(QPalette.ColorRole.PlaceholderText, placeholder_color)
+        self.ssid_24_input.setPalette(ssid_24_palette)
+        ssid_24_layout.addWidget(ssid_24_label)
+        ssid_24_layout.addWidget(self.ssid_24_input)
+        self.ssid_24_section.hide()
+        control_layout.addSpacing(8)
+        control_layout.addWidget(self.ssid_24_section)
         control_layout.addSpacing(10)
+
+        # 热点自身的 MAC：不是上行伪装；实际 BSSID 由后端在启动后独立扫描验证。
+        self.mac_section = QWidget()
+        mac_section_layout = QVBoxLayout(self.mac_section)
+        mac_section_layout.setContentsMargins(0, 0, 0, 10)
+        mac_section_layout.setSpacing(5)
+        mac_label = QLabel("热点 BSSID / MAC 地址（手动固定）")
+        mac_label.setObjectName("fieldLabel")
+        self.mac_input = QLineEdit()
+        self.mac_input.setObjectName("hotspotMacInput")
+        self.mac_input.setPlaceholderText("例如 02:1A:2B:3C:4D:5E")
+        self.mac_input.setFixedHeight(46)
+        self.mac_input.setToolTip(mac_tooltip)
+        mac_palette = self.mac_input.palette()
+        mac_palette.setColor(QPalette.ColorRole.PlaceholderText, placeholder_color)
+        self.mac_input.setPalette(mac_palette)
+        self.mac_hint_label = QLabel("仅作用于热点 BSSID，不改上行网卡。Windows 可能派生为另一地址，以独立实测为准；停止或启动失败时尝试还原，需管理员权限及驱动支持。")
+        self.mac_hint_label.setObjectName("macHint")
+        self.mac_hint_label.setWordWrap(True)
+        self.mac_hint_label.setToolTip(mac_tooltip)
+        mac_section_layout.addWidget(mac_label)
+        mac_section_layout.addWidget(self.mac_input)
+        mac_section_layout.addWidget(self.mac_hint_label)
+        self.mac_section.hide()
+        control_layout.addWidget(self.mac_section)
 
         divider = QFrame()
         divider.setObjectName("divider")
@@ -932,22 +1149,38 @@ class MainWindow(QMainWindow):
         ssid = self.settings.value('ssid', '')
         password = self.settings.value('password', '')
         self.ssid_input.setText(ssid)
+        self.ssid_24_input.setText(str(self.settings.value('ssid_24', '') or ''))
         self.password_input.setText(password)
-        band = str(self.settings.value("hotspot_band", "5") or "5")
+        band = str(self.settings.value("hotspot_band", "auto") or "auto")
         index = self.band_combo.findData(band)
         if index < 0:
-            index = self.band_combo.findData("5")
+            index = self.band_combo.findData("auto")
         if index >= 0:
             self.band_combo.blockSignals(True)
             self.band_combo.setCurrentIndex(index)
             self.band_combo.blockSignals(False)
+        separate = bool(self.settings.value("hotspot_separate_ssids", False, type=bool))
+        self.separate_ssid_checkbox.blockSignals(True)
+        self.separate_ssid_checkbox.setChecked(separate)
+        self.separate_ssid_checkbox.blockSignals(False)
+        custom_mac_enabled = bool(self.settings.value("hotspot_custom_mac_enabled", False, type=bool))
+        self.custom_mac_checkbox.blockSignals(True)
+        self.custom_mac_checkbox.setChecked(custom_mac_enabled)
+        self.custom_mac_checkbox.blockSignals(False)
+        self.mac_input.setText(str(self.settings.value("hotspot_custom_mac", "") or ""))
+        self._apply_ssid_mode(separate)
+        self._apply_mac_mode(custom_mac_enabled)
 
     def save_settings(self):
         """保存设置"""
         self.settings.setValue('ssid', self.ssid_input.text())
+        self.settings.setValue('ssid_24', self.ssid_24_input.text())
+        self.settings.setValue('hotspot_separate_ssids', self.separate_ssid_checkbox.isChecked())
         self.settings.setValue('password', self.password_input.text())
         self.settings.setValue("hotspot_adapter_id", self.adapter_combo.currentData() or "")
         self.settings.setValue("hotspot_band", self.band_combo.currentData() or "auto")
+        self.settings.setValue("hotspot_custom_mac_enabled", self.custom_mac_checkbox.isChecked())
+        self.settings.setValue("hotspot_custom_mac", self.mac_input.text())
 
     def showEvent(self, event):
         """窗口显示事件"""

@@ -94,7 +94,7 @@ QToolTip {
     border: 1px solid rgba(134, 239, 172, 70);
 }
 
-#statusLabel[state="busy"] {
+#statusLabel[state="busy"], #statusLabel[state="warning"] {
     color: #FDE68A;
     background-color: rgba(251, 191, 36, 30);
     border: 1px solid rgba(253, 230, 138, 70);
@@ -236,13 +236,13 @@ QComboBox QAbstractItemView::item {
     border-color: #E2E8F0;
 }
 
-#ssidInput, #inputContainer {
+#ssidInput, #ssid24Input, #inputContainer {
     background-color: #F8FAFC;
     border: 1px solid #DCE3ED;
     border-radius: 10px;
 }
 
-#ssidInput {
+#ssidInput, #ssid24Input {
     padding: 0 13px;
     color: #0F172A;
     font-size: 13px;
@@ -250,17 +250,17 @@ QComboBox QAbstractItemView::item {
     selection-color: #7C2D12;
 }
 
-#ssidInput:hover, #inputContainer:hover {
+#ssidInput:hover, #ssid24Input:hover, #inputContainer:hover {
     background-color: #FFFFFF;
     border-color: #FDBA74;
 }
 
-#ssidInput:focus, #inputContainer[focused="true"] {
+#ssidInput:focus, #ssid24Input:focus, #inputContainer[focused="true"] {
     background-color: #FFFFFF;
     border-color: #F97316;
 }
 
-#ssidInput:disabled {
+#ssidInput:disabled, #ssid24Input:disabled {
     background-color: #F1F5F9;
     color: #64748B;
     border-color: #E2E8F0;
@@ -297,14 +297,14 @@ QComboBox QAbstractItemView::item {
     background-color: #F1F5F9;
 }
 
-#autostartCheckBox {
+#autostartCheckBox, #separateSsidCheckBox {
     color: #334155;
     font-size: 12px;
     font-weight: 600;
     spacing: 9px;
 }
 
-#autostartCheckBox::indicator {
+#autostartCheckBox::indicator, #separateSsidCheckBox::indicator {
     width: 18px;
     height: 18px;
     background-color: #FFFFFF;
@@ -312,21 +312,21 @@ QComboBox QAbstractItemView::item {
     border-radius: 5px;
 }
 
-#autostartCheckBox::indicator:hover {
+#autostartCheckBox::indicator:hover, #separateSsidCheckBox::indicator:hover {
     border-color: #F97316;
 }
 
-#autostartCheckBox::indicator:checked {
+#autostartCheckBox::indicator:checked, #separateSsidCheckBox::indicator:checked {
     background-color: #F97316;
     border-color: #F97316;
     image: url("__CHECK__");
 }
 
-#autostartCheckBox:disabled {
+#autostartCheckBox:disabled, #separateSsidCheckBox:disabled {
     color: #94A3B8;
 }
 
-#autostartCheckBox::indicator:disabled {
+#autostartCheckBox::indicator:disabled, #separateSsidCheckBox::indicator:disabled {
     background-color: #F1F5F9;
     border-color: #E2E8F0;
 }
@@ -408,6 +408,73 @@ QComboBox QAbstractItemView::item {
 #copyrightLabel {
     color: #94A3B8;
     font-size: 11px;
+}
+
+/* ---------- 可选热点 MAC（沿用同一套输入/勾选视觉） ---------- */
+#hotspotMacInput {
+    background-color: #F8FAFC;
+    border: 1px solid #DCE3ED;
+    border-radius: 10px;
+    padding: 0 13px;
+    color: #0F172A;
+    font-size: 13px;
+    selection-background-color: #FED7AA;
+    selection-color: #7C2D12;
+}
+
+#hotspotMacInput:hover {
+    background-color: #FFFFFF;
+    border-color: #FDBA74;
+}
+
+#hotspotMacInput:focus {
+    background-color: #FFFFFF;
+    border-color: #F97316;
+}
+
+#hotspotMacInput:disabled {
+    background-color: #F1F5F9;
+    color: #64748B;
+    border-color: #E2E8F0;
+}
+
+#macHint {
+    color: #64748B;
+    font-size: 11px;
+}
+
+#customMacCheckBox {
+    color: #334155;
+    font-size: 12px;
+    font-weight: 600;
+    spacing: 9px;
+}
+
+#customMacCheckBox::indicator {
+    width: 18px;
+    height: 18px;
+    background-color: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 5px;
+}
+
+#customMacCheckBox::indicator:hover {
+    border-color: #F97316;
+}
+
+#customMacCheckBox::indicator:checked {
+    background-color: #F97316;
+    border-color: #F97316;
+    image: url("__CHECK__");
+}
+
+#customMacCheckBox:disabled {
+    color: #94A3B8;
+}
+
+#customMacCheckBox::indicator:disabled {
+    background-color: #F1F5F9;
+    border-color: #E2E8F0;
 }
 
 /* ---------- 通用消息框 ---------- */

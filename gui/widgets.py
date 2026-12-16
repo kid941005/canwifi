@@ -12,6 +12,7 @@ class SignalArtwork(QWidget):
         "idle": "#FB923C",
         "running": "#4ADE80",
         "busy": "#FBBF24",
+        "warning": "#FBBF24",
         "error": "#F87171",
     }
 

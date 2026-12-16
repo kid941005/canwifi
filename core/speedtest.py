@@ -1,6 +1,6 @@
 """轻量网络测速：仅使用 Python 标准库，通过 Cloudflare 的公开测速端点测试当前网络。
 
-测的是运行 LiteWifi 的这台电脑当前的互联网连接，而不是通过热点连接手机的无线链路。
+测的是运行 canwifi 的这台电脑当前的互联网连接，而不是通过热点连接手机的无线链路。
 延迟是 HTTPS 小请求的往返耗时（中位数），不等同于 ICMP ping；结果不能代表运营商签约带宽。
 """
 
@@ -12,9 +12,11 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+from core.version import APP_VERSION
+
 SPEEDTEST_HOST = "speed.cloudflare.com"
 SPEEDTEST_SERVICE = "Cloudflare"
-USER_AGENT = "LiteWifi/1.4 (+https://github.com/kid941005/canwifi)"
+USER_AGENT = f"canwifi/{APP_VERSION} (+https://github.com/kid941005/canwifi)"
 LATENCY_PATH = "/__down?bytes=1"
 DOWNLOAD_PATH = "/__down?bytes=25000000"
 UPLOAD_PATH = "/__up"
@@ -190,7 +192,7 @@ def _download_test(cancel_event, latency_ms, on_progress):
         threading.Thread(
             target=_download_worker,
             args=(cancel_event, stop_event, bytes_counter, slot, errors),
-            name=f"LiteWifi-speed-download-{slot}",
+            name=f"canwifi-speed-download-{slot}",
             daemon=True,
         )
         for slot in range(DOWNLOAD_THREADS)
@@ -285,7 +287,7 @@ def _upload_test(cancel_event, latency_ms, download_mbps, on_progress):
         threading.Thread(
             target=_upload_worker,
             args=(cancel_event, stop_event, bytes_counter, slot, errors),
-            name=f"LiteWifi-speed-upload-{slot}",
+            name=f"canwifi-speed-upload-{slot}",
             daemon=True,
         )
         for slot in range(UPLOAD_THREADS)

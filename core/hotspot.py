@@ -59,17 +59,23 @@ _STATE_NAMES = {
 }
 
 # GUI 传入的频段键；None 表示不改动 Windows 已保存的频段。
+# "auto" 是“5 GHz 优先”策略的持久化键名，不是 WinRT 的 AUTO：
+# 先按 5 GHz 完整启动并实测，失败后才改用 2.4 GHz 重新启动。
 _BAND_ATTRIBUTES = {
-    "auto": "AUTO",
     "2.4": "TWO_POINT_FOUR_GIGAHERTZ",
     "5": "FIVE_GIGAHERTZ",
+}
+_BAND_ATTEMPTS = {
+    "auto": ("5", "2.4"),
+    "5": ("5",),
+    "2.4": ("2.4",),
 }
 
 # MediaTek netr28ux 等驱动把 ChannelMode 保存在网卡类注册表键下（REG_SZ）。
 # 默认的 1（双频）会让驱动无视 WinRT 的 5 GHz 请求，并把承载网络建在 2.4 GHz。
 _CHANNEL_MODE_5 = 2
 _CHANNEL_MODE_DUAL = 1
-_CHANNEL_MODE_REQUESTS = {"5": _CHANNEL_MODE_5, "2.4": _CHANNEL_MODE_DUAL, "auto": _CHANNEL_MODE_DUAL}
+_CHANNEL_MODE_REQUESTS = {"5": _CHANNEL_MODE_5, "2.4": _CHANNEL_MODE_DUAL}
 _CHANNEL_MODE_LABELS = {0: "2.4 GHz Only", 1: "2.4 GHz + 5 GHz", 2: "5 GHz Only"}
 _NET_CLASS_KEY = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"
 _DRIVER_RESTART_TIMEOUT = 25.0
@@ -155,6 +161,31 @@ class _ChannelModeEntry:
     subkey: str
     mode: int
     value_type: int
+
+
+@dataclass(frozen=True)
+class _AdapterMacBackup:
+    """写入 NetworkAddress 前，所选网卡驱动参数的原始值（用于停止或失败时还原）。"""
+
+    adapter_guid: str
+    subkey: str
+    had_value: bool
+    value: object = None
+    value_type: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class _HotspotMacBaseline:
+    """写入自定义 MAC 前所选物理网卡的地址，以及它当前对应的 WFD 虚拟地址。
+
+    Windows 会把物理网卡的 MAC 变换成 Wi-Fi Direct 虚拟网卡的地址，实测自定义
+    物理地址 02:1A:2B:3C:4D:5E 被派生为 ...58 / ...59，并非固定的 +2 / +3。
+    因此校验实测 BSSID 时必须以系统上报的、属于所选父网卡的当前虚拟地址为准。
+    """
+
+    physical_mac: Optional[str]
+    parent_device_id: str
+    wifi_direct_macs: frozenset
 
 
 _runtime: Optional[SimpleNamespace] = None
@@ -246,15 +277,27 @@ def _wait_for_state(manager, wanted, timeout: float, what: str) -> None:
 
 
 def _query_net_adapters() -> dict:
-    """用 Get-NetAdapter 查询友好名称；查询失败只影响展示，不影响后续操作。"""
+    """用 Get-NetAdapter 查询可见与隐藏网卡（含 WFD 虚拟网卡及其父设备）。"""
     script = r"""
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $items = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object {
+    $pnp = [string]$_.PnPDeviceID
+    $parent = ''
+    # Windows 的 Wi-Fi Direct 虚拟网卡可能按驱动规则派生 MAC，不能假设固定 +2 / +3。
+    # 只对 WFD 读取父设备，避免逐张网卡查询拖慢网卡重启后的轮询。
+    if ($pnp -like '*\vwifimp_wfd\*') {
+        try {
+            $parent = [string](Get-PnpDeviceProperty -InstanceId $pnp -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop).Data
+        } catch {}
+    }
     [PSCustomObject]@{
         Name = [string]$_.Name
         Description = [string]$_.InterfaceDescription
         Status = [string]$_.Status
         Guid = [string]$_.InterfaceGuid
+        MacAddress = [string]$_.MacAddress
+        PnpDeviceId = $pnp
+        ParentDeviceId = $parent
     }
 })
 if ($items.Count -eq 0) { ConvertTo-Json -InputObject @() -Compress }
@@ -286,6 +329,9 @@ else { ConvertTo-Json -InputObject $items -Compress }
                 "name": str(item.get("Name") or ""),
                 "description": str(item.get("Description") or ""),
                 "status": str(item.get("Status") or ""),
+                "mac_address": str(item.get("MacAddress") or ""),
+                "pnp_device_id": str(item.get("PnpDeviceId") or ""),
+                "parent_device_id": str(item.get("ParentDeviceId") or ""),
             }
         return result
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
@@ -356,6 +402,249 @@ def _write_channel_mode(entry: _ChannelModeEntry, mode: int) -> None:
         winreg.SetValueEx(key, "ChannelMode", 0, entry.value_type, data)
 
 
+def _format_mac_address(number: int) -> str:
+    return ":".join(f"{(number >> shift) & 0xFF:02X}" for shift in (40, 32, 24, 16, 8, 0))
+
+
+def normalize_mac_address(value: str) -> str:
+    """校验并规范手动填写的单播 MAC；允许冒号、连字符或不带分隔符。"""
+    text = str(value).strip() if value is not None else ""
+    compact = text.replace(":", "").replace("-", "")
+    if len(compact) != 12 or any(char not in "0123456789abcdefABCDEF" for char in compact):
+        raise HotspotError("MAC 地址格式无效，请输入 12 位十六进制地址，例如 02:1A:2B:3C:4D:5E。")
+    number = int(compact, 16)
+    if number == 0 or number == 0xFFFFFFFFFFFF:
+        raise HotspotError("不能使用全 0 或广播地址作为热点 MAC，请输入单播地址，例如 02:1A:2B:3C:4D:5E。")
+    if int(compact[:2], 16) & 1:
+        raise HotspotError("热点 MAC 必须是单播地址（第一个字节最低位为 0），例如 02:1A:2B:3C:4D:5E。")
+    return _format_mac_address(number)
+
+
+def _try_normalize_mac(value: object) -> Optional[str]:
+    try:
+        return normalize_mac_address(str(value or ""))
+    except HotspotError:
+        return None
+
+
+def _canonical_pnp_device_id(value: object) -> str:
+    return str(value or "").strip().casefold()
+
+
+def _is_wifi_direct_adapter(info: dict) -> bool:
+    pnp = _canonical_pnp_device_id(info.get("pnp_device_id"))
+    if "\\vwifimp_wfd\\" in pnp:
+        return True
+    description = str(info.get("description") or "").strip().casefold()
+    return description.startswith("microsoft wi-fi direct virtual adapter")
+
+
+def _wifi_direct_adapter_macs(adapters: dict, parent_device_id: object) -> frozenset:
+    """只返回系统上报为指定物理网卡子设备的 WFD 虚拟网卡当前 MAC。"""
+    parent = _canonical_pnp_device_id(parent_device_id)
+    if not parent or not isinstance(adapters, dict):
+        return frozenset()
+    result = set()
+    for info in adapters.values():
+        if not isinstance(info, dict) or not _is_wifi_direct_adapter(info):
+            continue
+        if _canonical_pnp_device_id(info.get("parent_device_id")) != parent:
+            continue
+        mac = _try_normalize_mac(info.get("mac_address"))
+        if mac is not None:
+            result.add(mac)
+    return frozenset(result)
+
+
+def _capture_hotspot_mac_baseline(adapter_guid: str) -> _HotspotMacBaseline:
+    """写入自定义 MAC 前记录所选网卡物理地址、父设备身份和 WFD 虚拟地址。"""
+    adapters = _query_net_adapters()
+    info = adapters.get(_canonical_guid(adapter_guid), {})
+    if not isinstance(info, dict):
+        info = {}
+    parent = str(info.get("pnp_device_id") or "").strip()
+    return _HotspotMacBaseline(
+        physical_mac=_try_normalize_mac(info.get("mac_address")),
+        parent_device_id=parent,
+        wifi_direct_macs=_wifi_direct_adapter_macs(adapters, parent),
+    )
+
+
+def _current_hotspot_wifi_direct_macs(baseline: Optional[_HotspotMacBaseline]) -> frozenset:
+    if baseline is None or not baseline.parent_device_id:
+        return frozenset()
+    return _wifi_direct_adapter_macs(_query_net_adapters(), baseline.parent_device_id)
+
+
+def _check_observed_bssid(
+    custom_mac: str,
+    observed_bssid: Optional[str],
+    current_wifi_direct_macs: frozenset = frozenset(),
+    baseline: Optional[_HotspotMacBaseline] = None,
+) -> None:
+    """核实独立扫描的 BSSID 是填写值或系统上报的、本次新派生的 WFD 地址。
+
+    实测 MediaTek MT7612U / Windows 10 在默认物理 MAC 上派生 +2 / +3，但写入
+    自定义物理 MAC 后可能按完全不同的规则派生。因此不能把 +2 / +3 当成通用
+    规则：必须比对系统报告的、属于所选物理网卡的 WFD 虚拟网卡 MAC。
+    """
+    try:
+        observed = normalize_mac_address(observed_bssid or "")
+    except HotspotError:
+        observed = str(observed_bssid or "未知")
+    if observed == custom_mac:
+        return
+    if baseline is not None and observed in current_wifi_direct_macs:
+        # 填写原物理地址时派生结果不变是正常的；填写新地址则必须看到新派生地址。
+        if observed not in baseline.wifi_direct_macs or baseline.physical_mac == custom_mac:
+            return
+    reported = "、".join(sorted(current_wifi_direct_macs)) or "未读取到属于所选网卡的虚拟地址"
+    raise HotspotError(
+        f"已为热点网卡设置自定义 MAC {custom_mac}，但另一张 Wi-Fi 网卡实测热点 BSSID 为 {observed}。"
+        f"该地址既不等于填写值，也不是系统当前为所选网卡报告的、本次设置后新派生的 Wi-Fi Direct 虚拟地址（{reported}）。"
+        "Windows 或驱动可能没有应用该设置，或虚拟网卡没有刷新；"
+        "请更新网卡驱动、换用支持自定义 MAC 的热点网卡，或关闭自定义 MAC 后重试。"
+    )
+
+
+def _find_adapter_driver_subkey(adapter_guid: str) -> Optional[str]:
+    """在网卡类键中按 NetCfgInstanceId 定位当前物理网卡的驱动参数子键。"""
+    if winreg is None:
+        return None
+    try:
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _NET_CLASS_KEY)
+    except OSError:
+        return None
+    with root:
+        index = 0
+        while index < 1024:
+            try:
+                subkey = winreg.EnumKey(root, index)
+            except OSError:
+                break
+            index += 1
+            if not subkey.isdigit():
+                continue
+            try:
+                with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as key:
+                    try:
+                        instance_id = winreg.QueryValueEx(key, "NetCfgInstanceId")[0]
+                    except OSError:
+                        continue
+                    if _canonical_guid(instance_id) == adapter_guid:
+                        return subkey
+            except OSError:
+                continue
+    return None
+
+
+def _read_network_address_backup(adapter_guid: str, subkey: str) -> _AdapterMacBackup:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, _NET_CLASS_KEY + "\\" + subkey, 0, winreg.KEY_READ
+        ) as key:
+            try:
+                value, value_type = winreg.QueryValueEx(key, "NetworkAddress")
+            except FileNotFoundError:
+                return _AdapterMacBackup(adapter_guid, subkey, False)
+            return _AdapterMacBackup(adapter_guid, subkey, True, value, value_type)
+    except OSError as exc:
+        raise HotspotError("读取所选网卡原来的 MAC 驱动参数失败，未修改网卡。请以管理员身份运行后重试。") from exc
+
+
+def _set_network_address_value(subkey: str, value_type: int, value: object) -> None:
+    with winreg.OpenKey(
+        winreg.HKEY_LOCAL_MACHINE, _NET_CLASS_KEY + "\\" + subkey, 0, winreg.KEY_SET_VALUE
+    ) as key:
+        winreg.SetValueEx(key, "NetworkAddress", 0, value_type, value)
+
+
+def _delete_network_address_value(subkey: str) -> None:
+    with winreg.OpenKey(
+        winreg.HKEY_LOCAL_MACHINE, _NET_CLASS_KEY + "\\" + subkey, 0, winreg.KEY_SET_VALUE
+    ) as key:
+        try:
+            winreg.DeleteValue(key, "NetworkAddress")
+        except FileNotFoundError:
+            pass
+
+
+def _prepare_driver_mac(adapter_guid: str, mac_address: str) -> _AdapterMacBackup:
+    """把自定义物理 MAC 写入所选网卡的 NetworkAddress 并重载驱动。
+
+    这是驱动级、临时的修改：只影响所选热点网卡；返回备份供停止或失败时还原。
+    不同驱动可能忽略该值或以自己的规则派生虚拟 BSSID，调用方还必须独立扫描校验。
+    """
+    if winreg is None:
+        raise HotspotError("当前环境不支持网卡驱动参数，无法设置自定义 MAC。")
+    subkey = _find_adapter_driver_subkey(adapter_guid)
+    if subkey is None:
+        raise HotspotError("未找到所选热点网卡的驱动参数，无法设置自定义 MAC。该网卡可能不支持此方式。")
+    backup = _read_network_address_backup(adapter_guid, subkey)
+    try:
+        _set_network_address_value(subkey, winreg.REG_SZ, mac_address.replace(":", ""))
+    except OSError as exc:
+        raise HotspotError(
+            "设置自定义 MAC 需要修改所选热点网卡的驱动参数，请以管理员身份运行 canwifi；"
+            "如果已以管理员身份运行，则可能是这张网卡的驱动不支持 NetworkAddress 设置。"
+        ) from exc
+    try:
+        _restart_net_adapter(adapter_guid)
+    except Exception as exc:
+        try:
+            _restore_driver_mac(backup)
+        except HotspotError:
+            pass
+        raise HotspotError(
+            "已写入自定义 MAC，但重新加载热点网卡失败，已尝试还原原驱动参数。请刷新网卡列表后重试。"
+        ) from exc
+    return backup
+
+
+def _restore_driver_mac(backup: _AdapterMacBackup) -> None:
+    """精确还原 NetworkAddress（原先没有则删除）并重新加载所选物理网卡。"""
+    try:
+        if backup.had_value:
+            _set_network_address_value(backup.subkey, backup.value_type, backup.value)
+        else:
+            _delete_network_address_value(backup.subkey)
+    except OSError as exc:
+        raise HotspotError(
+            "还原所选热点网卡原来的 MAC 驱动参数失败。请保留管理员权限后重试关闭热点；"
+            "如仍失败，请在设备管理器中检查该网卡的 NetworkAddress 设置或重启电脑。"
+        ) from exc
+    try:
+        _restart_net_adapter(backup.adapter_guid)
+    except Exception as exc:
+        raise HotspotError(
+            "已写回原来的 MAC 驱动参数，但重新加载热点网卡失败。请确认网卡仍在位后重试关闭热点。"
+        ) from exc
+
+
+def _wait_for_adapter_physical_mac(adapter_guid: str, expected_mac: str, timeout: float = 10.0) -> None:
+    """重载驱动后确认所选网卡实际报告的物理 MAC 已是用户填写的地址。"""
+    deadline = time.monotonic() + timeout
+    last_reported = "未知"
+    while True:
+        info = _query_net_adapters().get(adapter_guid, {})
+        raw_mac = str(info.get("mac_address") or "").strip()
+        if raw_mac:
+            last_reported = raw_mac.replace("-", ":").upper()
+            try:
+                if normalize_mac_address(raw_mac) == expected_mac:
+                    return
+            except HotspotError:
+                pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.35, remaining))
+    raise HotspotError(
+        f"已写入自定义 MAC {expected_mac}，但重新加载后网卡实际报告的物理 MAC 为 {last_reported}，"
+        "驱动没有应用该设置。请更新网卡驱动后重试，或关闭自定义 MAC。"
+    )
+
+
 def _restart_net_adapter(adapter_guid: str) -> None:
     """重启所选物理网卡，让驱动重新读取 ChannelMode 高级属性。"""
     script = r'''
@@ -382,7 +671,7 @@ exit 0
     if completed.returncode != 0:
         raise HotspotError(
             "为应用频段设置而重启所选 Wi-Fi 网卡失败"
-            f"（错误码 {completed.returncode}）。请确认网卡仍在位，并以管理员身份运行 LiteWifi 后重试。"
+            f"（错误码 {completed.returncode}）。请确认网卡仍在位，并以管理员身份运行 canwifi 后重试。"
         )
 
 
@@ -390,11 +679,11 @@ def _prepare_driver_band(adapter_guid: str, band_key: Optional[str]) -> DriverBa
     """让所选频段与驱动 ChannelMode 一致；只在确有该高级选项时改动所选网卡。
 
     MediaTek 驱动默认 1（2.4G + 5G）时无视 WinRT 的 5 GHz 请求。请求 5 GHz
-    时切到 2（5G Only），请求 2.4 GHz/自动时切回 1。
+    时切到 2（5G Only），请求 2.4 GHz 时切回 1。
 
     注册表值不保证驱动运行时已经应用：实测值已经是 2，但驱动仍把热点发在
     2.4 GHz；必须重新加载驱动才会生效。因此固定选择 5 GHz/2.4 GHz 时，即使
-    值未变也重启所选网卡；自动模式仅在值改变时写回双频并重启。
+    值未变也重启所选网卡。5 GHz 优先策略的两次尝试分别调用本函数。
     调整后不自动恢复；由下一次启动按新选择管理。
     """
     desired = _CHANNEL_MODE_REQUESTS.get(str(band_key).strip().lower()) if band_key is not None else None
@@ -410,12 +699,9 @@ def _prepare_driver_band(adapter_guid: str, band_key: Optional[str]) -> DriverBa
         except OSError as exc:
             raise HotspotError(
                 "检测到所选 Wi-Fi 网卡的驱动频段模式（Channel Mode）会把 5 GHz 热点回落到 2.4 GHz；"
-                "自动调整该驱动设置需要管理员权限。请以管理员身份运行 LiteWifi 后重试，"
+                "自动调整该驱动设置需要管理员权限。请以管理员身份运行 canwifi 后重试，"
                 "或在设备管理器的网卡高级设置中把 Channel Mode 改为 5G Only。"
             ) from exc
-    # 自动模式双频已开启时不重启；固定的 2.4/5 GHz 需要驱动重新读取并真正应用该模式。
-    if not wrote_mode and str(band_key).strip().lower() == "auto":
-        return DriverBandPolicy(True, False, entry.mode, desired)
     try:
         _restart_net_adapter(adapter_guid)
     except Exception as exc:
@@ -451,19 +737,24 @@ def _wait_for_wifi_adapter(runtime, adapter_guid: str, timeout: float = _DRIVER_
     raise HotspotError("调好网卡频段模式后没有重新找到所选 Wi-Fi 网卡，请刷新网卡列表后重试。")
 
 
-def _verify_actual_band(ssid: str, scanner_guid: str) -> Optional[str]:
-    """用另一张 Wi-Fi 网卡扫描并返回实测频段键；无可用扫描结果时返回 None。"""
+def _observe_actual_hotspot(ssid: str, scanner_guid: str):
+    """用另一张 Wi-Fi 网卡读取热点信标（频段、BSSID）；无法扫描时返回 None。"""
     try:
         from core.wifi_band import observe_ssid
 
-        observation = observe_ssid(scanner_guid, ssid, timeout=_BAND_SCAN_TIMEOUT)
+        return observe_ssid(scanner_guid, ssid, timeout=_BAND_SCAN_TIMEOUT)
     except Exception:
         return None
+
+
+def _verify_actual_band(ssid: str, scanner_guid: str) -> Optional[str]:
+    """用另一张 Wi-Fi 网卡扫描并返回实测频段键；无可用扫描结果时返回 None。"""
+    observation = _observe_actual_hotspot(ssid, scanner_guid)
     return observation.band if observation is not None else None
 
 
 def _check_observed_band(requested: Optional[str], observed: Optional[str]) -> None:
-    if observed is None or requested == "auto":
+    if observed is None:
         return
     if requested in ("2.4", "5") and observed != requested:
         requested_name = _BAND_LABELS.get(requested, requested)
@@ -489,7 +780,7 @@ def _resolve_band(runtime, band):
     key = str(band).strip().lower()
     attribute = _BAND_ATTRIBUTES.get(key)
     if attribute is None:
-        raise HotspotError("不支持的热点频段，请选择自动、2.4 GHz 或 5 GHz")
+        raise HotspotError("不支持的热点频段，请选择 5 GHz 优先、5 GHz 或 2.4 GHz")
     band_enum = getattr(runtime, "TetheringWiFiBand", None)
     if band_enum is None or not hasattr(band_enum, attribute):
         raise HotspotError("当前 Windows 版本不支持选择热点频段，请更新系统后重试")
@@ -547,12 +838,12 @@ def _restart_ics_service() -> None:
     except (OSError, subprocess.SubprocessError) as exc:
         raise HotspotError(
             "Windows 的 DNS 代理没有响应，自动重置互联网连接共享（ICS）服务失败。"
-            "请确认以管理员身份运行 LiteWifi 后重试。"
+            "请确认以管理员身份运行 canwifi 后重试。"
         ) from exc
     if completed.returncode != 0:
         raise HotspotError(
             "Windows 的 DNS 代理没有响应，自动重置互联网连接共享（ICS）服务失败"
-            f"（错误码 {completed.returncode}）。请确认以管理员身份运行 LiteWifi 后重试。"
+            f"（错误码 {completed.returncode}）。请确认以管理员身份运行 canwifi 后重试。"
         )
 
 
@@ -604,7 +895,13 @@ class HotspotManager:
         self.band: Optional[str] = None
         self.dns_repaired = False
         self.actual_band: Optional[str] = None
+        self.effective_band: Optional[str] = None
+        self.fallback_from: Optional[str] = None
+        self.fallback_reason: Optional[str] = None
         self.driver_mode_changed = False
+        self.custom_mac: Optional[str] = None
+        self.actual_bssid: Optional[str] = None
+        self._mac_backup: Optional[_AdapterMacBackup] = None
         self._tethering_manager = None
 
     def list_adapters(self):
@@ -652,23 +949,42 @@ class HotspotManager:
             ))
         return sorted(adapters, key=lambda item: (item.is_uplink, item.display_name.casefold()))
 
-    def create_hotspot(self, ssid: str, passphrase: str, adapter_id: Optional[str] = None, band: Optional[str] = None) -> None:
+    def create_hotspot(self, ssid: str, passphrase: str, adapter_id: Optional[str] = None, band: Optional[str] = None, ssid_24: Optional[str] = None, custom_mac: Optional[str] = None) -> None:
         """用 adapter_id 指定的 Wi-Fi 网卡创建热点，共享当前互联网连接。
 
-        adapter_id 为 None 时自动选择第一张不是当前上行连接的 Wi-Fi 网卡。
-        失败时抛出 HotspotError，成功后才把 is_running 置为 True。
+        band="auto" 表示 5 GHz 优先：只有 5 GHz 完整启动并通过实际频段校验才
+        算成功；否则清理这次尝试并用 2.4 GHz 重新完成全部启动步骤。
+        ssid 是 5 GHz 名称；ssid_24 不为 None 时，2.4 GHz 使用该名称（单频广播）。
+        band=None 保留 Windows 原有频段设置。失败时抛出 HotspotError，成功后才
+        把 is_running 置为 True。
+
+        custom_mac 不为 None 时，把手动填写的单播 MAC 写入所选热点网卡的
+        NetworkAddress 驱动参数，并独立扫描确认实际 BSSID 与请求匹配。实际 BSSID
+        必须是填写值，或 Windows 为所选物理网卡新派生的 Wi-Fi Direct 虚拟地址；
+        不同驱动/型号的派生规则不同（不能假设固定 +2 / +3），以系统实际报告的
+        WFD 虚拟网卡地址为准。该修改仅在本次热点运行期间有效，停止或启动失败时
+        还原原驱动参数。需要管理员权限、驱动支持和另一张 Wi-Fi 网卡用于独立观测。
         """
         ssid = str(ssid) if ssid is not None else ""
         passphrase = str(passphrase) if passphrase is not None else ""
         _validate_credentials(ssid, passphrase)
+        alt_ssid = str(ssid_24) if ssid_24 is not None else None
+        if alt_ssid is not None:
+            _validate_credentials(alt_ssid, passphrase)
+        custom_mac_value = normalize_mac_address(custom_mac) if custom_mac is not None else None
         if self.is_running:
             raise HotspotError("热点已经在运行，请先关闭热点")
 
+        band_key = None if band is None else str(band).strip().lower()
+        if band_key is not None and band_key not in _BAND_ATTEMPTS:
+            raise HotspotError("不支持的热点频段，请选择 5 GHz 优先、5 GHz 或 2.4 GHz")
+        attempt_bands = _BAND_ATTEMPTS[band_key] if band_key is not None else (None,)
+
         runtime = _get_runtime()
         manager_cls = runtime.NetworkOperatorTetheringManager
+        mac_backup = None
+        mac_baseline = None
         try:
-            band_key = None if band is None else str(band).strip().lower()
-            target_band = _resolve_band(runtime, band)
             profile = runtime.NetworkInformation.get_internet_connection_profile()
             if profile is None:
                 raise HotspotError("当前没有可用的互联网连接，请先让电脑连接网络")
@@ -706,74 +1022,155 @@ class HotspotManager:
                     )
 
             target = available[chosen_guid]
-            driver_policy = _prepare_driver_band(chosen_guid, band_key)
-            if driver_policy.changed:
-                # 网卡被重启过，旧 WinRT 对象可能失效，必须使用重新枚举的对象。
+            scanner_guid = _choose_band_scanner(available, chosen_guid, uplink_guid)
+            mac_backup = None
+            if custom_mac_value is not None:
+                if scanner_guid is None:
+                    raise HotspotError(
+                        "验证自定义 MAC 的实际热点 BSSID 需要另一张 Wi-Fi 网卡。"
+                        "请保留一张用于上网的 Wi-Fi 网卡，或用有线网络提供上行；"
+                        "否则无法确认驱动是否应用了该地址，未修改网卡。"
+                    )
+                # 先读取所选物理网卡的 WFD 虚拟地址基线，再写 NetworkAddress 并重载。
+                mac_baseline = _capture_hotspot_mac_baseline(chosen_guid)
+                mac_backup = _prepare_driver_mac(chosen_guid, custom_mac_value)
                 target = _wait_for_wifi_adapter(runtime, chosen_guid)
-            manager = manager_cls.create_from_connection_profile(profile, target.network_adapter)
-            if manager is None:
-                raise HotspotError("Windows 无法为该网卡创建热点管理器（网卡可能不支持移动热点）")
-
+                _wait_for_adapter_physical_mac(chosen_guid, custom_mac_value)
             dns_repaired = False
-            actual_band = None
-            try:
-                _configure_and_start(runtime, manager, ssid, passphrase, target_band)
-                if not _probe_ics_dns():
-                    # SharedAccess 进程偶尔会保留旧的 DNS 代理状态。仅重启热点
-                    # 不够，需要重置 ICS 服务后用新的管理器重新配置并启动热点。
-                    _stop_tethering_manager(runtime, manager, "停止热点以修复 DNS")
-                    # 真机回归：重置 ICS 后直接在这张老 MediaTek 网卡上重启承载网络，
-                    # WinRT 仍回报 FIVE_GIGAHERTZ，但独立扫描实测已回落到 2.4 GHz。
-                    # 停止/重置后须重新按请求频段准备驱动，并用重启后的新网卡对象。
-                    recovery_policy = _prepare_driver_band(chosen_guid, band_key)
-                    if recovery_policy.changed:
-                        driver_policy = recovery_policy
-                        target = _wait_for_wifi_adapter(runtime, chosen_guid)
-                    _restart_ics_service()
-                    repaired_manager = manager_cls.create_from_connection_profile(profile, target.network_adapter)
-                    if repaired_manager is None:
-                        raise HotspotError("重置网络共享服务后，Windows 无法重新创建热点管理器")
-                    manager = repaired_manager
-                    _configure_and_start(runtime, manager, ssid, passphrase, target_band)
-                    if not _probe_ics_dns():
-                        raise HotspotError(
-                            "热点已启动，但 Windows 的 DNS 代理仍无法解析域名。"
-                            "请检查电脑当前是否能正常上网和解析域名，然后重试。"
-                        )
-                    dns_repaired = True
-                # WinRT 的 band 配置成功不代表无线电真在这个频段。用另一张
-                # Wi-Fi 网卡扫描信标中心频率；固定频段时，只有实测一致才算成功。
-                if band_key is not None:
-                    scanner_guid = _choose_band_scanner(available, chosen_guid, uplink_guid)
-                    if scanner_guid is not None:
-                        actual_band = _verify_actual_band(ssid, scanner_guid)
-                        if actual_band is None and band_key in ("2.4", "5"):
-                            raise HotspotError(
-                                f"热点已启动，但另一张 Wi-Fi 网卡在 {_BAND_SCAN_TIMEOUT:g} 秒内"
-                                "没有扫描到该热点，无法确认实际频段。请确认热点网卡正在发射信号，"
-                                "更新其驱动后重试；也可改选“自动”频段。"
-                            )
-                        _check_observed_band(band_key, actual_band)
-            except Exception:
-                # 不要留下一个已经启动、却未登记到本管理器且 DNS 不可用的热点。
-                try:
-                    _stop_tethering_manager(runtime, manager, "清理未完成的热点")
-                except Exception:
-                    pass
-                raise
-        except HotspotError:
-            raise
-        except Exception as exc:
-            raise HotspotError(f"启动热点失败：{exc}") from exc
+            driver_mode_changed = False
+            first_failure = None
+            final_manager = None
+            final_actual_band = None
+            final_actual_bssid = None
+            active_band = None
+            active_ssid = ssid
 
-        self._tethering_manager = manager
+            for index, attempt_band in enumerate(attempt_bands):
+                attempt_ssid = alt_ssid if attempt_band == "2.4" and alt_ssid is not None else ssid
+                attempt_dns_repaired = False
+                attempt_actual_band = None
+                attempt_actual_bssid = None
+                try:
+                    target_band = _resolve_band(runtime, attempt_band)
+                    driver_policy = _prepare_driver_band(chosen_guid, attempt_band)
+                    if driver_policy.changed:
+                        driver_mode_changed = True
+                        # 网卡被重启过，旧 WinRT 对象可能失效，必须使用重新枚举的对象。
+                        target = _wait_for_wifi_adapter(runtime, chosen_guid)
+                    manager = manager_cls.create_from_connection_profile(profile, target.network_adapter)
+                    if manager is None:
+                        raise HotspotError("Windows 无法为该网卡创建热点管理器（网卡可能不支持移动热点）")
+                    try:
+                        _configure_and_start(runtime, manager, attempt_ssid, passphrase, target_band)
+                        if not _probe_ics_dns():
+                            # SharedAccess 进程偶尔会保留旧的 DNS 代理状态。仅重启热点
+                            # 不够，需要重置 ICS 服务后用新的管理器重新配置并启动热点。
+                            _stop_tethering_manager(runtime, manager, "停止热点以修复 DNS")
+                            # 真机回归：重置 ICS 后直接在这张老 MediaTek 网卡上重启承载网络，
+                            # WinRT 仍回报 FIVE_GIGAHERTZ，但独立扫描实测已回落到 2.4 GHz。
+                            # 停止/重置后须重新按本次尝试频段准备驱动，并用重启后的新网卡对象。
+                            recovery_policy = _prepare_driver_band(chosen_guid, attempt_band)
+                            if recovery_policy.changed:
+                                driver_mode_changed = True
+                                target = _wait_for_wifi_adapter(runtime, chosen_guid)
+                            _restart_ics_service()
+                            repaired_manager = manager_cls.create_from_connection_profile(profile, target.network_adapter)
+                            if repaired_manager is None:
+                                raise HotspotError("重置网络共享服务后，Windows 无法重新创建热点管理器")
+                            manager = repaired_manager
+                            _configure_and_start(runtime, manager, attempt_ssid, passphrase, target_band)
+                            if not _probe_ics_dns():
+                                raise HotspotError(
+                                    "热点已启动，但 Windows 的 DNS 代理仍无法解析域名。"
+                                    "请检查电脑当前是否能正常上网和解析域名，然后重试。"
+                                )
+                            attempt_dns_repaired = True
+                        # WinRT 的配置值不代表无线电真的应用了频段/MAC。用另一张 Wi-Fi 网卡
+                        # 独立扫描信标；自定义 MAC 模式还必须实测 BSSID 与填写地址或派生值匹配。
+                        if custom_mac_value is not None:
+                            observation = _observe_actual_hotspot(attempt_ssid, scanner_guid)
+                            if observation is None:
+                                raise HotspotError(
+                                    f"热点已启动，但另一张 Wi-Fi 网卡在 {_BAND_SCAN_TIMEOUT:g} 秒内"
+                                    "没有扫描到该热点，无法验证自定义 MAC 对应的实际 BSSID。"
+                                    "请确认热点网卡正在发射信号并更新其驱动后重试。"
+                                )
+                            attempt_actual_band = observation.band
+                            attempt_actual_bssid = observation.bssid
+                            current_wfd_macs = _current_hotspot_wifi_direct_macs(mac_baseline)
+                            _check_observed_bssid(
+                                custom_mac_value, attempt_actual_bssid, current_wfd_macs, mac_baseline
+                            )
+                            _check_observed_band(attempt_band, attempt_actual_band)
+                        elif attempt_band is not None and scanner_guid is not None:
+                            attempt_actual_band = _verify_actual_band(attempt_ssid, scanner_guid)
+                            if attempt_actual_band is None and attempt_band in ("2.4", "5"):
+                                raise HotspotError(
+                                    f"热点已启动，但另一张 Wi-Fi 网卡在 {_BAND_SCAN_TIMEOUT:g} 秒内"
+                                    "没有扫描到该热点，无法确认实际频段。请确认热点网卡正在发射信号，"
+                                    "更新其驱动后重试；也可改选“2.4 GHz”频段。"
+                                )
+                            _check_observed_band(attempt_band, attempt_actual_band)
+                    except Exception:
+                        # 不要留下一个已经启动、却未登记到本管理器且 DNS/频段不合格的热点。
+                        try:
+                            _stop_tethering_manager(runtime, manager, "清理未完成的热点")
+                        except Exception:
+                            pass
+                        raise
+                except Exception as exc:
+                    if attempt_dns_repaired:
+                        dns_repaired = True
+                    attempt_error = exc if isinstance(exc, HotspotError) else HotspotError(f"启动热点失败：{exc}")
+                    if index + 1 < len(attempt_bands):
+                        # 这次尝试的启动失败原因只用于成功回退后的说明或最终合并错误。
+                        first_failure = str(attempt_error)
+                        continue
+                    if len(attempt_bands) > 1 and first_failure is not None:
+                        raise HotspotError(
+                            "5 GHz 优先启动失败，且回退到 2.4 GHz 也未成功。\n"
+                            f"5 GHz：{first_failure}\n"
+                            f"2.4 GHz：{attempt_error}"
+                        ) from exc
+                    raise attempt_error from (None if attempt_error is exc else exc)
+                else:
+                    # 本次尝试通过全部启动、DNS 和独立频段校验，成为最终热点。
+                    if attempt_dns_repaired:
+                        dns_repaired = True
+                    final_manager = manager
+                    final_actual_band = attempt_actual_band
+                    final_actual_bssid = attempt_actual_bssid
+                    active_band = attempt_band
+                    active_ssid = attempt_ssid
+                    break
+
+            if final_manager is None:
+                raise HotspotError("启动热点失败：没有可用的频段尝试")
+        except Exception as exc:
+            failure = exc if isinstance(exc, HotspotError) else HotspotError(f"启动热点失败：{exc}")
+            if mac_backup is not None:
+                try:
+                    _restore_driver_mac(mac_backup)
+                except HotspotError as restore_exc:
+                    raise HotspotError(f"{failure}\n此外，{restore_exc}") from failure
+            if failure is exc:
+                raise
+            raise failure from exc
+
+        self._tethering_manager = final_manager
         self.adapter_id = chosen_guid
-        self.ssid = ssid
+        self.ssid = active_ssid
         self.passphrase = passphrase
         self.band = band_key
+        self.effective_band = active_band
+        self.actual_band = final_actual_band
+        self.fallback_from = "5" if first_failure is not None else None
+        self.fallback_reason = first_failure
         self.dns_repaired = dns_repaired
-        self.actual_band = actual_band
-        self.driver_mode_changed = driver_policy.changed
+        self.driver_mode_changed = driver_mode_changed
+        self.custom_mac = custom_mac_value
+        self.actual_bssid = final_actual_bssid
+        self._mac_backup = mac_backup
         self.is_running = True
 
     def stop_hotspot(self) -> None:
@@ -791,6 +1188,11 @@ class HotspotManager:
         except Exception as exc:
             raise HotspotError(f"停止热点失败：{exc}") from exc
 
+        backup = self._mac_backup
+        if backup is not None:
+            # 还原失败时保留运行状态和备份，界面可再次点击关闭以重试还原。
+            _restore_driver_mac(backup)
+
         self._tethering_manager = None
         self.adapter_id = None
         self.ssid = None
@@ -798,7 +1200,13 @@ class HotspotManager:
         self.band = None
         self.dns_repaired = False
         self.actual_band = None
+        self.effective_band = None
+        self.fallback_from = None
+        self.fallback_reason = None
         self.driver_mode_changed = False
+        self.custom_mac = None
+        self.actual_bssid = None
+        self._mac_backup = None
         self.is_running = False
 
 

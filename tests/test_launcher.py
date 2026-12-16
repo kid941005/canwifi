@@ -56,6 +56,35 @@ class LegacyDiscoveryTests(unittest.TestCase):
             found = launcher.find_legacy_instances(current)
         self.assertEqual([p.pid for p in found], [304])
 
+    def test_v15_is_detected_as_released_old_name_for_160(self):
+        current = r"D:\LiteWifi\dist\WiFi热点管理工具-1.6.0.exe"
+        with patch.object(launcher.win32process, "EnumProcesses", return_value=[305]), \
+             patch.object(launcher, "_query_image_path", return_value=r"D:\LiteWifi\dist\WiFi热点管理工具-1.5.0.exe"):
+            found = launcher.find_legacy_instances(current)
+        self.assertEqual([p.pid for p in found], [305])
+
+
+    def test_v16_is_detected_as_a_released_old_name_for_170(self):
+        current = r"D:\LiteWifi\dist\WiFi热点管理工具-1.7.0.exe"
+        with patch.object(launcher.win32process, "EnumProcesses", return_value=[306]), \
+             patch.object(launcher, "_query_image_path", return_value=r"D:\LiteWifi\dist\WiFi热点管理工具-1.6.0.exe"):
+            found = launcher.find_legacy_instances(current)
+        self.assertEqual([p.pid for p in found], [306])
+
+    def test_v17_is_detected_as_a_released_old_name_for_171(self):
+        current = r"D:\LiteWifi\dist\WiFi热点管理工具-1.7.1.exe"
+        with patch.object(launcher.win32process, "EnumProcesses", return_value=[307]), \
+             patch.object(launcher, "_query_image_path", return_value=r"D:\LiteWifi\dist\WiFi热点管理工具-1.7.0.exe"):
+            found = launcher.find_legacy_instances(current)
+        self.assertEqual([p.pid for p in found], [307])
+
+    def test_previous_nonbranded_171_candidate_is_replaced_by_canwifi_171(self):
+        current = r"D:\canwifi\canwifi-1.7.1.exe"
+        with patch.object(launcher.win32process, "EnumProcesses", return_value=[308]), \
+             patch.object(launcher, "_query_image_path", return_value=r"D:\LiteWifi\dist\WiFi热点管理工具-1.7.1.exe"):
+            found = launcher.find_legacy_instances(current)
+        self.assertEqual([p.pid for p in found], [308])
+
     def test_current_executable_is_never_treated_as_old_even_if_user_renamed_it(self):
         current = r"D:\LiteWifi\dist\WiFi热点管理工具-5GHz修复版.exe"
         with patch.object(launcher.win32process, "EnumProcesses", return_value=[201, 202]), \

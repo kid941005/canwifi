@@ -65,7 +65,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='WiFi热点管理工具',
+    name='canwifi',
     debug=False,
     bootloader_ignore_signals=False,
     # strip=True 会把 python312.dll 裁掉约 10 KB，导致打包后的 EXE 启动时
