@@ -81,10 +81,24 @@ def _emit(on_progress, progress):
         on_progress(progress)
 
 
+_SSL_CONTEXT = None
+_SSL_CONTEXT_LOCK = threading.Lock()
+
+
+def _get_ssl_context():
+    """Reuse one default TLS context; a speed test must not reload CA state per request."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
 def _new_connection(timeout=SOCKET_TIMEOUT):
     # 不修改系统代理或证书设置；遵循 Python 标准 TLS 校验。
     return http.client.HTTPSConnection(
-        SPEEDTEST_HOST, timeout=timeout, context=ssl.create_default_context()
+        SPEEDTEST_HOST, timeout=timeout, context=_get_ssl_context()
     )
 
 
@@ -154,11 +168,109 @@ def _worker_error(action, exc):
     return str(_network_error(action, exc))
 
 
-def _download_worker(cancel_event, stop_event, bytes_counter, slot, errors):
+class _TransferWindow:
+    """One phase's start gate, counters and monotonic measurement window.
+
+    Workers wait on ``gate`` before touching the network.  The coordinator calls
+    ``start()`` only after every thread has been created; therefore bytes and
+    elapsed time cover the same interval.  ``finish()`` records the real worker
+    completion time, so a final blocked read and the subsequent join cleanup
+    cannot stretch the denominator.  Counters close at the deadline or when
+    the worker stops.
+    """
+
+    def __init__(self, slots: int, duration: float):
+        self._lock = threading.Lock()
+        self._duration = duration
+        self.gate = threading.Event()
+        self.stop_event = threading.Event()
+        self._started_at = None
+        self._deadline = None
+        self._bytes = [0] * slots
+        self._finished_at = [None] * slots
+
+    @property
+    def started_at(self):
+        with self._lock:
+            return self._started_at
+
+    def start(self):
+        started = time.perf_counter()
+        with self._lock:
+            self._started_at = started
+            self._deadline = started + self._duration
+        # Publish both timestamps before any worker is allowed to connect.
+        self.gate.set()
+        return started
+
+    def stop(self):
+        # With no start window, wake waiters into the stopped branch so that
+        # partial thread.start() failures can always join already-started workers.
+        self.stop_event.set()
+        self.gate.set()
+
+    def expired(self):
+        now = time.perf_counter()
+        with self._lock:
+            return self._deadline is None or now >= self._deadline
+
+    def add(self, slot, byte_count):
+        now = time.perf_counter()
+        with self._lock:
+            if self.stop_event.is_set() or self._finished_at[slot] is not None:
+                return False
+            if self._deadline is None or now >= self._deadline:
+                return False
+            self._bytes[slot] += byte_count
+            return True
+
+    def total_bytes(self):
+        with self._lock:
+            return sum(self._bytes)
+
+    def bytes_for(self, slot):
+        with self._lock:
+            return self._bytes[slot]
+
+    def finish(self, slot):
+        now = time.perf_counter()
+        with self._lock:
+            if self._finished_at[slot] is None:
+                self._finished_at[slot] = now
+
+    def elapsed(self):
+        now = time.perf_counter()
+        with self._lock:
+            if self._started_at is None:
+                return 0.0
+            if all(value is not None for value in self._finished_at):
+                # Early completion freezes at the last real worker finish, not
+                # at the next main-loop poll (which may be up to one interval late).
+                end = max(self._finished_at)
+            else:
+                end = now
+            end = min(end, self._deadline)
+            return max(end - self._started_at, 0.0)
+
+
+def _upload_max_total_bytes():
+    """Largest whole-block upload the workers can ever confirm."""
+    payload = len(_UPLOAD_PAYLOAD)
+    return (UPLOAD_BYTES_PER_THREAD // payload) * payload * UPLOAD_THREADS
+
+
+def _upload_percent(sent):
+    budget = _upload_max_total_bytes()
+    fraction = min(max(sent, 0) / budget, 1.0) if budget > 0 else 0.0
+    return min(99, 55 + round(44 * fraction))
+
+
+def _download_worker(cancel_event, window, slot, errors):
     connection = None
     try:
-        while not cancel_event.is_set() and not stop_event.is_set():
-            if bytes_counter[slot] >= DOWNLOAD_BYTES_PER_REQUEST:
+        window.gate.wait()
+        while not cancel_event.is_set() and not window.stop_event.is_set():
+            if window.expired() or window.bytes_for(slot) >= DOWNLOAD_BYTES_PER_REQUEST:
                 return
             connection = _new_connection()
             connection.request("GET", DOWNLOAD_PATH, headers=_request_headers())
@@ -166,24 +278,32 @@ def _download_worker(cancel_event, stop_event, bytes_counter, slot, errors):
             if not 200 <= response.status < 300:
                 errors[slot] = str(_http_error("下载", response.status))
                 return
-            while not cancel_event.is_set() and not stop_event.is_set():
+            while not cancel_event.is_set() and not window.stop_event.is_set():
+                if window.expired():
+                    break
                 chunk = response.read(65536)
                 if not chunk:
                     break
-                bytes_counter[slot] += len(chunk)
+                if not window.add(slot, len(chunk)):
+                    return
+            # 正常自然完成时先保留连接，让 finally 先把完成时刻冻结，再关闭连接。
+            if (cancel_event.is_set() or window.stop_event.is_set() or window.expired()
+                    or window.bytes_for(slot) >= DOWNLOAD_BYTES_PER_REQUEST):
+                return
             connection.close()
             connection = None
     except Exception as exc:
         if not cancel_event.is_set():
             errors[slot] = _worker_error("下载", exc)
     finally:
+        # Freeze completion before connection cleanup, which is not transfer time.
+        window.finish(slot)
         if connection is not None:
             connection.close()
 
 
 def _download_test(cancel_event, latency_ms, on_progress):
-    stop_event = threading.Event()
-    bytes_counter = [0] * DOWNLOAD_THREADS
+    window = _TransferWindow(DOWNLOAD_THREADS, DOWNLOAD_DURATION)
     errors = [None] * DOWNLOAD_THREADS
     _emit(on_progress, SpeedTestProgress(
         "download", 10, "正在测试下载速度…", latency_ms=latency_ms, download_mbps=0.0
@@ -191,30 +311,27 @@ def _download_test(cancel_event, latency_ms, on_progress):
     threads = [
         threading.Thread(
             target=_download_worker,
-            args=(cancel_event, stop_event, bytes_counter, slot, errors),
+            args=(cancel_event, window, slot, errors),
             name=f"canwifi-speed-download-{slot}",
             daemon=True,
         )
         for slot in range(DOWNLOAD_THREADS)
     ]
-    # 线程创建本身耗时不定；等全部线程已经启动后再开始计时，保证实际拥有完整测量窗口。
-    started = time.perf_counter()
     started_threads = []
-    last_emit = started
-    deadline = started + DOWNLOAD_DURATION
     try:
         for thread in threads:
             thread.start()
             started_threads.append(thread)
-        started = time.perf_counter()
-        last_emit = started
-        deadline = started + DOWNLOAD_DURATION
+        # 全部线程已启动并在门后等待；此刻才设定起点并同时放行，
+        # 使线程创建耗时与测量窗口、字节计数彻底分离。
+        window.start()
+        last_emit = 0.0
         while True:
             _check_cancel(cancel_event)
-            elapsed = time.perf_counter() - started
-            received = sum(bytes_counter)
-            if time.perf_counter() >= deadline:
-                stop_event.set()
+            elapsed = window.elapsed()
+            received = window.total_bytes()
+            if elapsed >= DOWNLOAD_DURATION:
+                window.stop_event.set()
             elif elapsed - last_emit >= EMIT_INTERVAL:
                 mbps = _megabits_per_second(received, elapsed)
                 percent = min(55, 10 + round(45 * min(elapsed / DOWNLOAD_DURATION, 1.0)))
@@ -225,19 +342,20 @@ def _download_test(cancel_event, latency_ms, on_progress):
                 last_emit = elapsed
             if not any(thread.is_alive() for thread in threads):
                 break
-            if stop_event.is_set():
+            if window.stop_event.is_set():
                 # 给正在返回的读取一个短暂收尾机会，不阻塞 GUI 太长时间。
                 time.sleep(0.05)
             else:
-                time.sleep(min(EMIT_INTERVAL, max(0.0, deadline - time.perf_counter())))
+                time.sleep(min(EMIT_INTERVAL, max(0.0, DOWNLOAD_DURATION - elapsed)))
     finally:
         # 无论是到时、取消还是界面回调出错，都要通知并等待工作线程退出。
-        stop_event.set()
+        # stop() 同时打开启动门，线程创建中途失败也能唤醒并回收已启动线程。
+        window.stop()
         for thread in started_threads:
             thread.join()
-    elapsed = max(time.perf_counter() - started, 1e-6)
+    elapsed = max(window.elapsed(), 1e-6)
     _check_cancel(cancel_event)
-    received = sum(bytes_counter)
+    received = window.total_bytes()
     if received <= 0:
         details = next((error for error in errors if error), None)
         if details:
@@ -251,11 +369,17 @@ def _download_test(cancel_event, latency_ms, on_progress):
     return mbps
 
 
-def _upload_worker(cancel_event, stop_event, bytes_counter, slot, errors):
+def _upload_worker(cancel_event, window, slot, errors):
     connection = None
     try:
-        while not cancel_event.is_set() and not stop_event.is_set():
-            if bytes_counter[slot] >= UPLOAD_BYTES_PER_THREAD:
+        window.gate.wait()
+        payload_size = len(_UPLOAD_PAYLOAD)
+        confirmed = 0
+        while not cancel_event.is_set() and not window.stop_event.is_set():
+            if window.expired():
+                return
+            # 只发送完整块，且发送前就保证包含本块后仍不超过单线程上限。
+            if confirmed + payload_size > UPLOAD_BYTES_PER_THREAD:
                 return
             connection = _new_connection()
             connection.request(
@@ -268,20 +392,27 @@ def _upload_worker(cancel_event, stop_event, bytes_counter, slot, errors):
                 errors[slot] = str(_http_error("上传", response.status))
                 return
             # 仅统计服务器已确认收到（完整 2xx 响应）的上传数据，避免高估。
-            bytes_counter[slot] += len(_UPLOAD_PAYLOAD)
+            # 截止后才返回的响应不能进入结果，也不能把收尾等待算作吞吐时间。
+            if not window.add(slot, payload_size):
+                return
+            confirmed += payload_size
+            # 已达上限或需要退出时，由 finally 先 finish() 再关闭连接。
+            if (confirmed + payload_size > UPLOAD_BYTES_PER_THREAD
+                    or cancel_event.is_set() or window.stop_event.is_set() or window.expired()):
+                return
             connection.close()
             connection = None
     except Exception as exc:
         if not cancel_event.is_set():
             errors[slot] = _worker_error("上传", exc)
     finally:
+        window.finish(slot)
         if connection is not None:
             connection.close()
 
 
 def _upload_test(cancel_event, latency_ms, download_mbps, on_progress):
-    stop_event = threading.Event()
-    bytes_counter = [0] * UPLOAD_THREADS
+    window = _TransferWindow(UPLOAD_THREADS, UPLOAD_DURATION)
     errors = [None] * UPLOAD_THREADS
     _emit(on_progress, SpeedTestProgress(
         "upload", 55, "正在测试上传速度…", latency_ms=latency_ms,
@@ -290,33 +421,30 @@ def _upload_test(cancel_event, latency_ms, download_mbps, on_progress):
     threads = [
         threading.Thread(
             target=_upload_worker,
-            args=(cancel_event, stop_event, bytes_counter, slot, errors),
+            args=(cancel_event, window, slot, errors),
             name=f"canwifi-speed-upload-{slot}",
             daemon=True,
         )
         for slot in range(UPLOAD_THREADS)
     ]
-    # 与下载相同：先启动全部工作线程，再开启本次上传的测量窗口。
-    started = time.perf_counter()
     started_threads = []
-    last_emit = started
-    deadline = started + UPLOAD_DURATION
     try:
         for thread in threads:
             thread.start()
             started_threads.append(thread)
-        started = time.perf_counter()
-        last_emit = started
-        deadline = started + UPLOAD_DURATION
+        # 与下载相同：全部线程在启动门后等待，再统一设定起点并放行。
+        window.start()
+        last_emit = 0.0
         while True:
             _check_cancel(cancel_event)
-            elapsed = time.perf_counter() - started
-            sent = sum(bytes_counter)
-            if time.perf_counter() >= deadline:
-                stop_event.set()
+            elapsed = window.elapsed()
+            sent = window.total_bytes()
+            if elapsed >= UPLOAD_DURATION:
+                window.stop_event.set()
             elif elapsed - last_emit >= EMIT_INTERVAL:
                 mbps = _megabits_per_second(sent, elapsed)
-                percent = min(99, 55 + round(44 * min(sent / 20_000_000, 1.0)))
+                # 分母是所有线程按整块上限实际最多能确认的字节数。
+                percent = _upload_percent(sent)
                 _emit(on_progress, SpeedTestProgress(
                     "upload", percent, "正在测试上传速度…", latency_ms=latency_ms,
                     download_mbps=download_mbps, upload_mbps=mbps
@@ -324,17 +452,17 @@ def _upload_test(cancel_event, latency_ms, download_mbps, on_progress):
                 last_emit = elapsed
             if not any(thread.is_alive() for thread in threads):
                 break
-            if stop_event.is_set():
+            if window.stop_event.is_set():
                 time.sleep(0.05)
             else:
-                time.sleep(min(EMIT_INTERVAL, max(0.0, deadline - time.perf_counter())))
+                time.sleep(min(EMIT_INTERVAL, max(0.0, UPLOAD_DURATION - elapsed)))
     finally:
-        stop_event.set()
+        window.stop()
         for thread in started_threads:
             thread.join()
-    elapsed = max(time.perf_counter() - started, 1e-6)
+    elapsed = max(window.elapsed(), 1e-6)
     _check_cancel(cancel_event)
-    sent = sum(bytes_counter)
+    sent = window.total_bytes()
     if sent <= 0:
         details = next((error for error in errors if error), None)
         if details:

@@ -1,18 +1,18 @@
 from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                             QPushButton, QLabel, QLineEdit, QMessageBox, QFrame,
                             QSystemTrayIcon, QMenu, QApplication, QComboBox, QCheckBox,
-                            QGraphicsDropShadowEffect)
-from PyQt6.QtCore import Qt, QSettings, QTimer, QSize, QThread, pyqtSignal
-from PyQt6.QtGui import QIcon, QAction, QPainter, QColor, QPixmap, QImage, QFont, QPalette
+                            QGraphicsDropShadowEffect, QScrollArea)
+from PyQt6.QtCore import Qt, QSettings, QTimer, QSize, QThread, pyqtSignal, QRect
+from PyQt6.QtGui import QIcon, QAction, QPainter, QColor, QPixmap, QImage, QFont, QPalette, QCursor
 import os
 import sys
 from core.hotspot import HotspotManager, HotspotError, normalize_mac_address
 from core import autostart
+from core.secure_store import SecretStoreError, is_protected_secret, protect_secret, unprotect_secret
 from core.version import APP_TITLE, APP_VERSION
 from gui.styles import MAIN_STYLE
 from gui.speedtest_dialog import SpeedTestDialog
 from gui.widgets import SignalArtwork
-import base64
 
 class HotspotWorker(QThread):
     """在后台线程调用同步 WinRT 接口，避免启动/停止时卡住界面。"""
@@ -66,9 +66,17 @@ def get_asset_path(relative_path):
     try:
         base_path = sys._MEIPASS
     except Exception:
-        base_path = os.path.abspath(".")
-    
+        # 源码运行时按项目根目录定位，不依赖启动时的工作目录。
+        base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
+
+
+def _ssid_exceeds_utf8_limit(ssid: str) -> bool:
+    """Windows 热点 SSID 的上限是 32 个 UTF-8 字节，而非 32 个字符。"""
+    try:
+        return len(ssid.encode("utf-8")) > 32
+    except UnicodeEncodeError:
+        return True
 
 
 def _set_dynamic_property(widget, name, value):
@@ -126,6 +134,11 @@ class MainWindow(QMainWindow):
         self._speedtest_dialog = None
         self._close_retry_needed = False
         self._stopping_custom_mac = False
+        self._quitting = False
+        self._quit_worker = None
+        self._quit_error = None
+        self._credential_load_error = None
+        self._settings_save_error = None
         
         # 创建系统托盘
         self.setup_tray()
@@ -195,13 +208,9 @@ class MainWindow(QMainWindow):
         </svg>
         """
         
-        # 将SVG转换为QIcon的函数保持不变
+        # 与主窗口共用同一 SVG→QIcon 转换与缓存，避免两套实现。
         def svg_to_icon(svg_data, size=24):
-            svg_bytes = svg_data.encode('utf-8')
-            svg_base64 = base64.b64encode(svg_bytes).decode('utf-8')
-            icon = QIcon()
-            icon.addPixmap(QPixmap.fromImage(QImage.fromData(base64.b64decode(svg_base64))))
-            return icon
+            return self.svg_to_icon(svg_data, size)
         
         # 示主窗口动作
         show_window_action = QAction("显示主窗口", self)
@@ -240,6 +249,9 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         """处理窗口关闭事件"""
         event.ignore()  # 忽略关闭事件
+        # 隐藏到托盘就持久化未启动的编辑，不必等到真正开启热点。
+        if not self.save_settings():
+            QMessageBox.warning(self, "保存设置失败", self._settings_save_error or "无法安全保存热点密码。")
         self.hide()     # 隐藏窗口
         self.tray_icon.showMessage(
             APP_TITLE,
@@ -249,7 +261,9 @@ class MainWindow(QMainWindow):
         )
 
     def quit_application(self):
-        """退出应用程序"""
+        """退出应用程序；停止热点与还原网卡放到后台线程，避免界面无响应。"""
+        if self._quitting:
+            return
         if self.is_processing:
             QMessageBox.information(self, "请稍候", "热点操作正在进行中，请等待完成后再退出。")
             return
@@ -260,6 +274,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "请稍候", "网络测速正在进行中，请先点击“停止测速”或等待测速完成后再退出。")
             return
 
+        if not self.save_settings():
+            QMessageBox.warning(self, "保存设置失败", self._settings_save_error or "无法安全保存热点密码。")
         if self.hotspot.is_running:
             reply = QMessageBox.question(
                 self,
@@ -269,18 +285,56 @@ class MainWindow(QMainWindow):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-            try:
-                self.hotspot.stop_hotspot()
-            except Exception as exc:
-                QMessageBox.warning(self, "无法退出", f"停止热点失败，程序未退出：\n{exc}")
-                return
+            self._begin_quit_shutdown()
+            return
 
+        self._finish_quit()
+
+    def _begin_quit_shutdown(self):
+        """后台停止热点；成功后才退出，失败则留在界面中供用户重试。"""
+        self._quitting = True
+        self._quit_error = None
+        self.start_button.setText("正在退出…")
+        self._set_status_display("busy", "正在退出", "正在关闭热点", "停止热点并还原网卡设置后会自动退出，请稍候。")
+        self._update_controls()
+        worker = HotspotWorker(self.hotspot, "stop")
+        worker.succeeded.connect(self._on_quit_stop_succeeded)
+        worker.failed.connect(self._on_quit_stop_failed)
+        worker.finished.connect(self._on_quit_worker_finished)
+        self._quit_worker = worker
+        worker.start()
+
+    def _on_quit_stop_succeeded(self):
+        self._sync_hotspot_ui()
+
+    def _on_quit_stop_failed(self, message):
+        self._quit_error = message or "未知错误"
+
+    def _on_quit_worker_finished(self):
+        worker = self._quit_worker
+        self._quit_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self._quitting = False
+        error = self._quit_error
+        self._quit_error = None
+        if error is None:
+            self._finish_quit()
+            return
+        self._close_retry_needed = bool(self.hotspot.is_running)
+        self._sync_hotspot_ui(failed=not self.hotspot.is_running)
+        self._update_controls()
+        QMessageBox.warning(self, "无法退出", f"停止热点失败，程序未退出：\n{error}")
+
+    def _finish_quit(self):
         # 确保托盘图标被移除
         self.tray_icon.setVisible(False)
         QApplication.quit()
 
     def open_speed_test(self):
         """打开或激活唯一的测速面板；重复打开不会新建多个测速线程。"""
+        if self._quitting:
+            return
         if self._speedtest_dialog is None:
             self._speedtest_dialog = SpeedTestDialog(self)
         self._speedtest_dialog.show()
@@ -289,7 +343,7 @@ class MainWindow(QMainWindow):
 
     def toggle_hotspot(self):
         """从按钮或托盘发起启动/停止；WinRT 调用在后台线程执行。"""
-        if self.is_processing:
+        if self.is_processing or self._quitting:
             return
 
         if not self.hotspot.is_running:
@@ -304,13 +358,21 @@ class MainWindow(QMainWindow):
             if adapter.is_uplink:
                 QMessageBox.warning(self, "无法启动", "所选 Wi-Fi 网卡正在用于上网，不能同时发射热点。请选择另一张 Wi-Fi 网卡。")
                 return
-            if len(ssid.strip()) < 1 or len(ssid) > 32:
-                QMessageBox.warning(self, "输入有误", "热点名称须为 1–32 个字符。")
+            if len(ssid.strip()) < 1:
+                QMessageBox.warning(self, "输入有误", "请输入热点名称。")
+                return
+            if _ssid_exceeds_utf8_limit(ssid):
+                QMessageBox.warning(self, "输入有误", "热点名称的 UTF-8 编码不能超过 32 个字节（中文通常每个字占 3 个字节）。")
+                self.ssid_input.setFocus()
                 return
             separate_names = self.separate_ssid_checkbox.isChecked()
             ssid_24 = self.ssid_24_input.text() if separate_names else None
-            if ssid_24 is not None and (len(ssid_24.strip()) < 1 or len(ssid_24) > 32):
-                QMessageBox.warning(self, "输入有误", "2.4 GHz 热点名称须为 1–32 个字符。")
+            if ssid_24 is not None and len(ssid_24.strip()) < 1:
+                QMessageBox.warning(self, "输入有误", "请输入 2.4 GHz 热点名称。")
+                return
+            if ssid_24 is not None and _ssid_exceeds_utf8_limit(ssid_24):
+                QMessageBox.warning(self, "输入有误", "2.4 GHz 热点名称的 UTF-8 编码不能超过 32 个字节（中文通常每个字占 3 个字节）。")
+                self.ssid_24_input.setFocus()
                 return
             if ssid_24 is not None and ssid_24 == ssid:
                 QMessageBox.warning(self, "输入有误", "5 GHz 与 2.4 GHz 热点名称不能相同；请为其中一个频段使用不同的名称。")
@@ -369,7 +431,8 @@ class MainWindow(QMainWindow):
         self._close_retry_needed = False
         if self._task_action == "start":
             self._sync_hotspot_ui()
-            self.save_settings()
+            if not self.save_settings():
+                QMessageBox.warning(self, "保存设置失败", self._settings_save_error or "无法安全保存热点密码。")
             adapter = next((item for item in self.adapters if item.id == self.hotspot.adapter_id), None)
             location = adapter.display_name if adapter else "所选网卡"
             band_text = self._band_description()
@@ -408,14 +471,19 @@ class MainWindow(QMainWindow):
 
     def _on_task_failed(self, message):
         self._task_succeeded = False
-        self._close_retry_needed = bool(self._task_action == "stop" and self.hotspot.is_running)
+        # 任何失败只要后端仍报告热点/驱动清理待重试，都需要在同一条错误状态上
+        # 继续提供“重试关闭热点”；不能仅限主动停止的动作。
+        self._close_retry_needed = bool(self.hotspot.is_running)
         self._sync_hotspot_ui(failed=not self.hotspot.is_running)
         QMessageBox.warning(self, "热点操作失败", message or "未知错误")
 
     def _on_task_finished(self):
         action = self._task_action
         succeeded = self._task_succeeded
+        worker = self._worker
         self._worker = None
+        if worker is not None:
+            worker.deleteLater()
         self.is_processing = False
         self._task_action = None
         # 停止后或失败后刷新网卡；启动成功时保持当前选择不变。
@@ -467,7 +535,9 @@ class MainWindow(QMainWindow):
         finally:
             self.adapter_combo.blockSignals(False)
         selected = self._selected_adapter()
-        self.settings.setValue("hotspot_adapter_id", selected.id if selected else "")
+        # 枚举暂时为空（如设备重枚举）时不要清掉之前保存的选择。
+        if selected is not None:
+            self.settings.setValue("hotspot_adapter_id", selected.id)
         self._update_controls()
         return True
 
@@ -480,7 +550,8 @@ class MainWindow(QMainWindow):
         if self.is_processing or self.hotspot.is_running:
             return
         selected = self._selected_adapter()
-        self.settings.setValue("hotspot_adapter_id", selected.id if selected else "")
+        if selected is not None:
+            self.settings.setValue("hotspot_adapter_id", selected.id)
         self._update_controls()
 
     def on_band_changed(self, _index):
@@ -516,11 +587,32 @@ class MainWindow(QMainWindow):
         if checked:
             self.mac_input.setFocus()
 
-    def _apply_window_height(self):
-        """默认沿用紧凑布局；启用高级 MAC 输入时才增高窗口以显示提示。"""
+    def _available_screen_geometry(self) -> QRect:
+        """返回鼠标所在屏幕（找不到时主屏）的可用区域，已排除任务栏。"""
+        screen = QApplication.screenAt(QCursor.pos())
+        if screen is None:
+            screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return QRect()
+        return screen.availableGeometry()
+
+    def _desired_window_height(self) -> int:
+        """按展开的表单内容计算期望高度；窗口只在屏幕容纳得下时采用完整高度。"""
         height = 800 if self.separate_ssid_checkbox.isChecked() else 720
         if self.custom_mac_checkbox.isChecked():
             height += 104
+        return height
+
+    def _apply_window_height(self):
+        """保持紧凑布局；小屏或高 DPI 下限制窗口高度，由滚动区保证可操作。"""
+        desired = self._desired_window_height()
+        available = self._available_screen_geometry()
+        if available.isValid() and available.height() > 0:
+            # 预留约 48 逻辑像素给标题栏/边框，窗口移动到可用区中央后不会越界。
+            max_height = max(360, available.height() - 48)
+            height = min(desired, max_height)
+        else:
+            height = desired
         self.setFixedHeight(height)
 
     def _apply_mac_mode(self, enabled):
@@ -533,6 +625,9 @@ class MainWindow(QMainWindow):
     def on_autostart_toggled(self, checked):
         """用户勾选/取消时，后台更新当前用户的任务计划；不操作热点。"""
         if self._autostart_busy:
+            return
+        if self._quitting:
+            self._sync_autostart_widgets()
             return
         self._start_autostart_update(bool(checked))
 
@@ -562,7 +657,7 @@ class MainWindow(QMainWindow):
         self._update_autostart_hint()
 
     def _update_autostart_hint(self):
-        self.autostart_checkbox.setEnabled(not self._autostart_busy)
+        self.autostart_checkbox.setEnabled(not self._autostart_busy and not self._quitting)
         status = self._autostart_status
         if self._autostart_busy:
             action = "启用" if self._autostart_requested else "关闭"
@@ -621,7 +716,7 @@ class MainWindow(QMainWindow):
         return next((item for item in self.adapters if item.id == current), None)
 
     def _update_controls(self):
-        busy = self.is_processing
+        busy = self.is_processing or self._quitting
         running = self.hotspot.is_running
         editable = not busy and not running
         selected = self._selected_adapter()
@@ -643,12 +738,17 @@ class MainWindow(QMainWindow):
                 self.start_button.setText("重试关闭热点")
             else:
                 self.start_button.setText("关闭热点" if running else "开启热点")
-        self.start_button.setEnabled(not busy and (running or (selected is not None and not selected.is_uplink)))
+        can_start = not busy and (running or (selected is not None and not selected.is_uplink))
+        self.start_button.setEnabled(can_start)
         if hasattr(self, "toggle_action"):
-            self.toggle_action.setEnabled(not busy)
+            # 托盘菜单与主按钮共用完全相同的可用性判定。
+            self.toggle_action.setEnabled(can_start)
         self._update_adapter_hint()
 
     def _update_adapter_hint(self):
+        if self._quitting:
+            self._set_adapter_hint("正在停止热点并还原网卡设置，完成后会自动退出，请稍候…", "warning")
+            return
         if self.is_processing:
             if self._task_action == "start":
                 if (self.band_combo.currentData() or "auto") == "auto":
@@ -679,7 +779,7 @@ class MainWindow(QMainWindow):
                 hint = state + (f"（{band_text}）" if band_text else "") + "，共享当前网络。"
                 tooltip = ""
                 tone = "running"
-            if self.hotspot.driver_mode_changed:
+            if self.hotspot.driver_mode_changed and getattr(self.hotspot, "actual_band", None):
                 hint += " 已重载网卡驱动并确认频段。"
             if self.hotspot.dns_repaired:
                 hint += " 已重置共享服务并修复 DNS。"
@@ -774,9 +874,18 @@ class MainWindow(QMainWindow):
 
     def setup_ui(self):
         """构建品牌栏、状态主视觉、热点设置卡片和底部操作区。"""
+        # 正常屏幕上窗口保持紧凑的完整高度；小屏/高 DPI 时只缩小窗口并允许纵向滚动，
+        # 避免底部主操作按钮被标题栏或任务栏挡在屏幕外。
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setObjectName("contentScroll")
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setCentralWidget(self.scroll_area)
         central_widget = QWidget()
         central_widget.setObjectName("appRoot")
-        self.setCentralWidget(central_widget)
+        self.scroll_area.setWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
         main_layout.setContentsMargins(24, 15, 24, 12)
         main_layout.setSpacing(0)
@@ -873,6 +982,8 @@ class MainWindow(QMainWindow):
         adapter_label.setObjectName("fieldLabel")
         self.adapter_combo = QComboBox()
         self.adapter_combo.setObjectName("adapterCombo")
+        self.adapter_combo.setAccessibleName("热点网卡")
+        adapter_label.setBuddy(self.adapter_combo)
         self.adapter_combo.setFixedHeight(46)
         self.adapter_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.adapter_combo.setMinimumContentsLength(18)
@@ -915,6 +1026,8 @@ class MainWindow(QMainWindow):
 
         self.band_combo = QComboBox()
         self.band_combo.setObjectName("bandCombo")
+        self.band_combo.setAccessibleName("热点频段")
+        band_label.setBuddy(self.band_combo)
         self.band_combo.setFixedHeight(46)
         self.band_combo.setCursor(Qt.CursorShape.PointingHandCursor)
         self.band_combo.addItem("5 GHz 优先（失败回退 2.4 GHz）", "auto")
@@ -942,6 +1055,8 @@ class MainWindow(QMainWindow):
         self.ssid_label.setObjectName("fieldLabel")
         self.ssid_input = QLineEdit()
         self.ssid_input.setObjectName("ssidInput")
+        self.ssid_input.setAccessibleName("热点名称")
+        self.ssid_label.setBuddy(self.ssid_input)
         self.ssid_input.setPlaceholderText("输入热点名称")
         self.ssid_input.setFixedHeight(46)
         ssid_palette = self.ssid_input.palette()
@@ -967,6 +1082,8 @@ class MainWindow(QMainWindow):
         self.password_input.setPlaceholderText("至少 8 位")
         self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.password_input.setObjectName("passwordInput")
+        password_label.setBuddy(self.password_input)
+        self.password_input.setAccessibleName("热点密码")
         self.password_input.setFixedHeight(44)
         password_palette = self.password_input.palette()
         password_palette.setColor(QPalette.ColorRole.PlaceholderText, placeholder_color)
@@ -982,7 +1099,8 @@ class MainWindow(QMainWindow):
         self.toggle_password_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle_password_btn.clicked.connect(self.toggle_password_visibility)
         self.toggle_password_btn.hide()
-        self.toggle_password_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.toggle_password_btn.setToolTip("显示密码")
+        self.toggle_password_btn.setAccessibleName("显示密码")
         self.toggle_password_btn.setIcon(self.svg_to_icon(self.eye_closed_svg))
         self.toggle_password_btn.setIconSize(QSize(20, 20))
         password_layout.addWidget(self.password_input, 1)
@@ -1040,6 +1158,8 @@ class MainWindow(QMainWindow):
         ssid_24_label.setObjectName("fieldLabel")
         self.ssid_24_input = QLineEdit()
         self.ssid_24_input.setObjectName("ssid24Input")
+        self.ssid_24_input.setAccessibleName("2.4 GHz 热点名称")
+        ssid_24_label.setBuddy(self.ssid_24_input)
         self.ssid_24_input.setPlaceholderText("输入 2.4 GHz 热点名称")
         self.ssid_24_input.setFixedHeight(46)
         ssid_24_palette = self.ssid_24_input.palette()
@@ -1061,6 +1181,8 @@ class MainWindow(QMainWindow):
         mac_label.setObjectName("fieldLabel")
         self.mac_input = QLineEdit()
         self.mac_input.setObjectName("hotspotMacInput")
+        self.mac_input.setAccessibleName("热点 BSSID / MAC 地址（手动固定）")
+        mac_label.setBuddy(self.mac_input)
         self.mac_input.setPlaceholderText("例如 02:1A:2B:3C:4D:5E")
         self.mac_input.setFixedHeight(46)
         self.mac_input.setToolTip(mac_tooltip)
@@ -1145,12 +1267,31 @@ class MainWindow(QMainWindow):
         return card
 
     def load_settings(self):
-        """加载保存的设置"""
+        """加载设置；密码用当前 Windows 用户的 DPAPI 解密，并迁移旧版明文。"""
         ssid = self.settings.value('ssid', '')
-        password = self.settings.value('password', '')
+        stored_passphrase = str(self.settings.value('password', '') or '')
         self.ssid_input.setText(ssid)
         self.ssid_24_input.setText(str(self.settings.value('ssid_24', '') or ''))
-        self.password_input.setText(password)
+        self._credential_load_error = None
+        try:
+            saved_password = unprotect_secret(stored_passphrase)
+        except SecretStoreError as exc:
+            saved_password = ""
+            self._credential_load_error = str(exc)
+            self.password_input.setToolTip(self._credential_load_error)
+            self.password_input.setPlaceholderText("无法解密已保存的密码，请重新输入")
+        else:
+            self.password_input.setToolTip("")
+            self.password_input.setPlaceholderText("至少 8 位")
+        self.password_input.setText(saved_password)
+        # 读取到 1.7.1 及更早版本遗留的明文时立即改为密文；迁移失败仍允许本次使用，
+        # 下次保存会再次尝试，且不会用新的明文覆盖原有值。
+        if stored_passphrase and saved_password and not is_protected_secret(stored_passphrase):
+            try:
+                self.settings.setValue('password', protect_secret(saved_password))
+            except SecretStoreError as exc:
+                self._credential_load_error = str(exc)
+                self.password_input.setToolTip(self._credential_load_error)
         band = str(self.settings.value("hotspot_band", "auto") or "auto")
         index = self.band_combo.findData(band)
         if index < 0:
@@ -1171,16 +1312,24 @@ class MainWindow(QMainWindow):
         self._apply_ssid_mode(separate)
         self._apply_mac_mode(custom_mac_enabled)
 
-    def save_settings(self):
-        """保存设置"""
+    def save_settings(self) -> bool:
+        """保存设置；密码仅以 DPAPI 密文落盘，加密失败不覆盖已保存的值。"""
+        self._settings_save_error = None
         self.settings.setValue('ssid', self.ssid_input.text())
         self.settings.setValue('ssid_24', self.ssid_24_input.text())
         self.settings.setValue('hotspot_separate_ssids', self.separate_ssid_checkbox.isChecked())
-        self.settings.setValue('password', self.password_input.text())
+        try:
+            protected_passphrase = protect_secret(self.password_input.text())
+        except SecretStoreError as exc:
+            self._settings_save_error = str(exc)
+            return False
+        # 其他设置始终保存；密码仅在成功取得密文后才写入，绝不回退为明文。
+        self.settings.setValue('password', protected_passphrase)
         self.settings.setValue("hotspot_adapter_id", self.adapter_combo.currentData() or "")
         self.settings.setValue("hotspot_band", self.band_combo.currentData() or "auto")
         self.settings.setValue("hotspot_custom_mac_enabled", self.custom_mac_checkbox.isChecked())
         self.settings.setValue("hotspot_custom_mac", self.mac_input.text())
+        return True
 
     def showEvent(self, event):
         """窗口显示事件"""
@@ -1198,46 +1347,49 @@ class MainWindow(QMainWindow):
         if self.isVisible() and self.isActiveWindow():
             return
         
-        # 确保窗口可见
+        # 先按鼠标所在屏幕的可用区域（不含任务栏）收紧高度，再显示并居中。
+        self._apply_window_height()
         self.show()
-        
-        # 设置窗口位置到屏幕中心
-        screen = QApplication.primaryScreen().geometry()
-        x = (screen.width() - self.width()) // 2
-        y = (screen.height() - self.height()) // 2
-        self.move(x, y)
+        available = self._available_screen_geometry()
+        if available.isValid():
+            x = available.x() + max(0, (available.width() - self.width()) // 2)
+            y = available.y() + max(0, (available.height() - self.height()) // 2)
+            self.move(x, y)
         
         # 激活窗口
         self.activateWindow()
         self.raise_()
 
+    def _sync_password_toggle_visuals(self):
+        """让眼睛按钮的勾选态、工具提示和无障碍名称与真实密码可见性一致。"""
+        revealed = self.password_input.echoMode() == QLineEdit.EchoMode.Normal
+        self.toggle_password_btn.setChecked(revealed)
+        label = "隐藏密码" if revealed else "显示密码"
+        self.toggle_password_btn.setToolTip(label)
+        self.toggle_password_btn.setAccessibleName(label)
+        self.toggle_password_btn.setIcon(self.svg_to_icon(self.eye_open_svg if revealed else self.eye_closed_svg))
+
     def toggle_password_visibility(self):
         """切换密码可见性"""
         if self.password_input.echoMode() == QLineEdit.EchoMode.Password:
             self.password_input.setEchoMode(QLineEdit.EchoMode.Normal)
-            self.toggle_password_btn.setIcon(self.svg_to_icon(self.eye_open_svg))
         else:
             self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
-            self.toggle_password_btn.setIcon(self.svg_to_icon(self.eye_closed_svg))
+        self._sync_password_toggle_visuals()
         # 点击后让输入框重新获得焦点
         self.password_input.setFocus()
 
     def svg_to_icon(self, svg_data, size=24):
-        """将SVG数据转换为QIcon"""
+        """将SVG数据转换为QIcon（无需经 Base64 往返）。"""
         if not hasattr(self, '_icon_cache'):
             self._icon_cache = {}
-        
-        # 使用SVG数据作为缓存键
-        cache_key = hash(svg_data)
+        cache_key = svg_data
         if cache_key in self._icon_cache:
             return self._icon_cache[cache_key]
-        
-        svg_bytes = svg_data.encode('utf-8')
-        svg_base64 = base64.b64encode(svg_bytes).decode('utf-8')
+        image = QImage.fromData(svg_data.encode('utf-8'))
         icon = QIcon()
-        icon.addPixmap(QPixmap.fromImage(QImage.fromData(base64.b64decode(svg_base64))))
-        
-        # 缓存图标
+        if not image.isNull():
+            icon.addPixmap(QPixmap.fromImage(image))
         self._icon_cache[cache_key] = icon
         return icon
 
@@ -1250,7 +1402,7 @@ class MainWindow(QMainWindow):
             # 如果隐藏按钮时密码是可见的，将其切换回隐藏状态
             if self.password_input.echoMode() == QLineEdit.EchoMode.Normal:
                 self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
-                self.toggle_password_btn.setIcon(self.svg_to_icon(self.eye_closed_svg))
+                self._sync_password_toggle_visuals()
 
     def password_focus_in(self, event):
         """密码输入框获得焦点时的处理"""
@@ -1276,4 +1428,4 @@ class MainWindow(QMainWindow):
             # 确保密码在失去焦点时恢复隐藏状态
             if self.password_input.echoMode() == QLineEdit.EchoMode.Normal:
                 self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
-                self.toggle_password_btn.setIcon(self.svg_to_icon(self.eye_closed_svg))
+                self._sync_password_toggle_visuals()

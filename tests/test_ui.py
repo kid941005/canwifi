@@ -7,12 +7,13 @@ from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QSettings
+from PyQt6.QtCore import QSettings, QObject, QRect, pyqtSignal
 from PyQt6.QtGui import QImage
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox
 
 from core.autostart import AutostartStatus
 from core.hotspot import WifiAdapterInfo
+from core.secure_store import SecretStoreError, is_protected_secret, protect_secret, unprotect_secret
 from core.version import APP_TITLE, APP_VERSION
 from gui.main_window import MainWindow
 from gui.speedtest_dialog import SpeedTestDialog
@@ -37,17 +38,41 @@ class DummyWorker:
         self.deleted = True
 
 
+class DummyQuitWorker(QObject):
+    """记录退出时发起的后台停止请求；由测试显式发出信号模拟线程完成。"""
+
+    succeeded = pyqtSignal()
+    failed = pyqtSignal(str)
+    finished = pyqtSignal()
+
+    def __init__(self, manager, action):
+        super().__init__()
+        self.manager = manager
+        self.action = action
+        self.started = False
+        self.deleted = False
+
+    def start(self):
+        self.started = True
+
+    def deleteLater(self):
+        self.deleted = True
+
+
 class MainWindowUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
         cls.temp_settings = tempfile.TemporaryDirectory()
+        # 保存进程级 QSettings 配置，避免本模块把其他测试的默认存储也改到临时 ini。
+        cls.previous_settings_format = QSettings.defaultFormat()
         QSettings.setDefaultFormat(QSettings.Format.IniFormat)
         QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, cls.temp_settings.name)
 
     @classmethod
     def tearDownClass(cls):
         cls.app.processEvents()
+        QSettings.setDefaultFormat(cls.previous_settings_format)
         cls.temp_settings.cleanup()
 
     def setUp(self):
@@ -60,6 +85,11 @@ class MainWindowUiTests(unittest.TestCase):
         self.autostart_patch.start()
         self.addCleanup(self.adapters_patch.stop)
         self.addCleanup(self.autostart_patch.stop)
+        # 离屏平台的默认屏幕只有 800 高；普通断言按常见桌面屏幕验证完整展开高度。
+        # 小屏/滚动行为由独立用例显式模拟。
+        self.geometry_patch = patch.object(MainWindow, "_available_screen_geometry", return_value=QRect(0, 0, 1920, 1040))
+        self.geometry_patch.start()
+        self.addCleanup(self.geometry_patch.stop)
         QSettings("WiFiHotspot", "Settings").clear()
         self.window = MainWindow()
         self.app.processEvents()
@@ -493,6 +523,316 @@ class MainWindowUiTests(unittest.TestCase):
             w._on_task_succeeded()
         self.assertIn("热点网卡 MAC 设置已还原", toast.call_args.args[1])
         self.assertFalse(w._close_retry_needed)
+
+
+    def test_small_screen_caps_height_to_available_area_and_scrolls(self):
+        w = self.window
+        small_screen = QRect(0, 0, 1024, 600)
+        with patch.object(w, "_available_screen_geometry", return_value=small_screen):
+            w.separate_ssid_checkbox.setChecked(True)
+            self.assertEqual((w.width(), w.height()), (520, 552))
+            w.custom_mac_checkbox.setChecked(True)
+            # 即使同时展开高级项，也不突破可用高度；完整内容通过纵向滚动访问。
+            self.assertEqual((w.width(), w.height()), (520, 552))
+            self.assertEqual(w.scroll_area.frameShape(), w.scroll_area.frameShape().NoFrame)
+            w.show()
+            self.app.processEvents()
+            self.assertGreater(w.scroll_area.verticalScrollBar().maximum(), 0)
+            w.scroll_area.ensureWidgetVisible(w.start_button)
+            self.app.processEvents()
+            self.assertGreater(w.scroll_area.verticalScrollBar().value(), 0)
+            # 从托盘恢复时以鼠标所在屏幕的可用工作区居中，不把底部藏到任务栏下面。
+            w.hide()
+            w.activate_from_tray()
+            self.app.processEvents()
+            self.assertGreaterEqual(w.y(), 0)
+            self.assertLessEqual(w.y() + w.height(), small_screen.bottom() + 1)
+            w.hide()
+            w._apply_window_height()
+            w.custom_mac_checkbox.setChecked(False)
+            w.separate_ssid_checkbox.setChecked(False)
+            self.assertEqual(w.height(), 552)
+
+    def test_ssid_validation_counts_utf8_bytes_not_only_characters(self):
+        from gui import main_window as mw
+        w = self.window
+        self.assertFalse(mw._ssid_exceeds_utf8_limit("a" * 32))
+        self.assertTrue(mw._ssid_exceeds_utf8_limit("a" * 33))
+        self.assertFalse(mw._ssid_exceeds_utf8_limit("汉" * 10))  # 30 字节
+        self.assertTrue(mw._ssid_exceeds_utf8_limit("汉" * 11))  # 33 字节
+        w.ssid_input.setText("汉" * 11)
+        w.password_input.setText("TestPass123")
+        with patch.object(w, "_start_task") as start, patch("gui.main_window.QMessageBox.warning") as warning:
+            w.toggle_hotspot()
+            start.assert_not_called()
+            self.assertIn("UTF-8", warning.call_args.args[2])
+        w.ssid_input.setText("汉" * 10)
+        with patch.object(w, "_start_task") as start:
+            w.toggle_hotspot()
+            start.assert_called_once()
+        w.separate_ssid_checkbox.setChecked(True)
+        w.ssid_input.setText("Main")
+        w.ssid_24_input.setText("汉" * 11)
+        with patch.object(w, "_start_task") as start, patch("gui.main_window.QMessageBox.warning") as warning:
+            w.toggle_hotspot()
+            start.assert_not_called()
+            self.assertIn("2.4 GHz", warning.call_args.args[2])
+        w.ssid_24_input.setText("汉" * 10)
+        with patch.object(w, "_start_task") as start:
+            w.toggle_hotspot()
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args[5], "汉" * 10)
+
+    def test_start_failure_that_leaves_cleanup_offers_retry_close_action(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w.hotspot.adapter_id = "usb-test-guid"
+        w.hotspot.band = "auto"
+        w._task_action = "start"
+        with patch("gui.main_window.QMessageBox.warning"):
+            w._on_task_failed("5 GHz 启动失败，清理失败，热点可能仍在运行")
+        self.assertTrue(w._close_retry_needed)
+        w._update_controls()
+        self.assertEqual(w.start_button.text(), "重试关闭热点")
+        self.assertEqual(w.status_label.text(), "关闭未完成")
+        self.assertFalse(w.ssid_input.isEnabled())
+        self.assertIn("重试关闭热点", w.adapter_hint_label.text())
+        with patch.object(w, "_start_task", MagicMock()) as start:
+            w.toggle_hotspot()
+            start.assert_called_once_with("stop")
+
+    def test_finished_worker_is_deleted_and_hidden_edits_are_saved(self):
+        w = self.window
+        dummy = DummyWorker()
+        w._worker = dummy
+        w._task_action = "start"
+        w._task_succeeded = True
+        w.is_processing = True
+        w._on_task_finished()
+        self.assertTrue(dummy.deleted)
+        self.assertIsNone(w._worker)
+        self.assertFalse(w.is_processing)
+        # 关闭窗口只是隐藏到托盘，但编辑仍应持久化，不必等到成功开启热点。
+        w.ssid_input.setText("Edited on tray")
+        w.password_input.setText("TestPass123")
+        w.separate_ssid_checkbox.setChecked(True)
+        w.ssid_24_input.setText("Edited 2.4")
+        w.custom_mac_checkbox.setChecked(True)
+        w.mac_input.setText("02:1A:2B:3C:4D:5E")
+        w.close()
+        self.app.processEvents()
+        self.assertFalse(w.isVisible())
+        saved = QSettings("WiFiHotspot", "Settings")
+        self.assertEqual(saved.value("ssid"), "Edited on tray")
+        self.assertEqual(saved.value("ssid_24"), "Edited 2.4")
+        stored = saved.value("password")
+        self.assertTrue(is_protected_secret(stored))
+        self.assertNotIn("TestPass123", stored)
+        self.assertEqual(unprotect_secret(stored), "TestPass123")
+        self.assertEqual(saved.value("hotspot_separate_ssids"), "true")
+        self.assertEqual(saved.value("hotspot_custom_mac_enabled"), "true")
+        self.assertEqual(saved.value("hotspot_custom_mac"), "02:1A:2B:3C:4D:5E")
+
+    def test_empty_adapter_enumeration_keeps_saved_adapter_selection(self):
+        w = self.window
+        settings = QSettings("WiFiHotspot", "Settings")
+        settings.setValue("hotspot_adapter_id", "remember-me")
+        w.adapter_combo.blockSignals(True)
+        w.adapter_combo.clear()
+        w.adapter_combo.blockSignals(False)
+        with patch.object(w.hotspot, "list_adapters", return_value=[]):
+            self.assertTrue(w.refresh_adapters(silent=True))
+        self.assertEqual(settings.value("hotspot_adapter_id"), "remember-me")
+
+    def test_driver_reload_and_tray_action_follow_verifiable_state(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w.hotspot.adapter_id = "usb-test-guid"
+        w.hotspot.band = "5"
+        w.hotspot.driver_mode_changed = True
+        w.hotspot.actual_band = None
+        w._update_adapter_hint()
+        self.assertNotIn("已重载网卡驱动并确认频段", w.adapter_hint_label.text())
+        w.hotspot.actual_band = "5"
+        w._update_adapter_hint()
+        self.assertIn("已重载网卡驱动并确认频段", w.adapter_hint_label.text())
+        w.hotspot.is_running = False
+        w.hotspot.actual_band = None
+        w.adapter_combo.setCurrentIndex(1)  # 当前上行网卡不能发射
+        w._update_controls()
+        self.assertFalse(w.start_button.isEnabled())
+        self.assertFalse(w.toggle_action.isEnabled())
+        w.adapter_combo.setCurrentIndex(0)
+        w._update_controls()
+        self.assertTrue(w.start_button.isEnabled())
+        self.assertTrue(w.toggle_action.isEnabled())
+
+    def test_password_visibility_button_reports_state_and_resets_when_hidden(self):
+        w = self.window
+        from PyQt6.QtWidgets import QLineEdit
+        w.password_input.setText("TestPass123")
+        w.toggle_password_visibility()
+        self.assertEqual(w.password_input.echoMode(), QLineEdit.EchoMode.Normal)
+        self.assertTrue(w.toggle_password_btn.isChecked())
+        self.assertEqual(w.toggle_password_btn.toolTip(), "隐藏密码")
+        self.assertEqual(w.toggle_password_btn.accessibleName(), "隐藏密码")
+        w.password_input.clearFocus()
+        w.update_password_visibility_button()
+        self.assertEqual(w.password_input.echoMode(), QLineEdit.EchoMode.Password)
+        self.assertFalse(w.toggle_password_btn.isChecked())
+        self.assertEqual(w.toggle_password_btn.toolTip(), "显示密码")
+        self.assertEqual(w.toggle_password_btn.accessibleName(), "显示密码")
+
+    def test_legacy_plaintext_password_is_migrated_on_load(self):
+        settings = QSettings("WiFiHotspot", "Settings")
+        settings.setValue("password", "Legacy123!")
+        migrated = MainWindow()
+        try:
+            self.assertEqual(migrated.password_input.text(), "Legacy123!")
+            stored = settings.value("password")
+            self.assertTrue(is_protected_secret(stored))
+            self.assertNotIn("Legacy123!", stored)
+            self.assertEqual(unprotect_secret(stored), "Legacy123!")
+            self.assertEqual(migrated.password_input.toolTip(), "")
+        finally:
+            migrated.tray_icon.hide()
+            migrated.hide()
+            migrated.deleteLater()
+            self.app.processEvents()
+
+    def test_unreadable_protected_password_stays_empty_and_asks_for_reentry(self):
+        w = self.window
+        settings = w.settings
+        settings.setValue("password", "dpapi:not-valid-base64-or-ciphertext")
+        w.load_settings()
+        self.assertEqual(w.password_input.text(), "")
+        self.assertIn("无法解密", w.password_input.placeholderText())
+        self.assertTrue(w.password_input.toolTip())
+        self.assertNotIn("not-valid-base64", w.password_input.toolTip())
+
+    def test_encryption_failure_does_not_overwrite_password_with_plaintext(self):
+        w = self.window
+        settings = w.settings
+        previous_ciphertext = protect_secret("Previous123!")
+        settings.setValue("password", previous_ciphertext)
+        w.password_input.setText("NewPassword123!")
+        w.ssid_input.setText("Saved despite lock")
+        with patch("gui.main_window.protect_secret", side_effect=SecretStoreError("加密服务不可用")):
+            self.assertFalse(w.save_settings())
+        self.assertEqual(settings.value("password"), previous_ciphertext)
+        self.assertNotEqual(settings.value("password"), "NewPassword123!")
+        self.assertIn("加密服务不可用", w._settings_save_error)
+        self.assertEqual(settings.value("ssid"), "Saved despite lock")
+        self.assertEqual(unprotect_secret(settings.value("password")), "Previous123!")
+
+    def test_quit_running_hotspot_runs_stop_in_background_then_exits(self):
+        w = self.window
+        w.hotspot.is_running = True
+        dummy = DummyQuitWorker(w.hotspot, "stop")
+        with patch.object(w, "save_settings", return_value=True), \
+             patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+             patch("gui.main_window.HotspotWorker", return_value=dummy) as worker_cls, \
+             patch.object(w, "_finish_quit") as finish, \
+             patch.object(w.hotspot, "stop_hotspot") as direct_stop:
+            w.quit_application()
+            worker_cls.assert_called_once_with(w.hotspot, "stop")
+            self.assertTrue(dummy.started)
+            direct_stop.assert_not_called()
+            self.assertTrue(w._quitting)
+            self.assertEqual(w.status_label.text(), "正在退出")
+            self.assertEqual(w.status_label.property("state"), "busy")
+            self.assertFalse(w.start_button.isEnabled())
+            self.assertFalse(w.adapter_combo.isEnabled())
+            self.assertIn("完成后会自动退出", w.adapter_hint_label.text())
+            finish.assert_not_called()
+            dummy.succeeded.emit()
+            dummy.finished.emit()
+            self.assertTrue(dummy.deleted)
+            self.assertIsNone(w._quit_worker)
+            self.assertFalse(w._quitting)
+            finish.assert_called_once()
+
+    def test_quit_stop_failure_stays_open_and_offers_cleanup_retry(self):
+        w = self.window
+        w.hotspot.is_running = True
+        dummy = DummyQuitWorker(w.hotspot, "stop")
+        with patch.object(w, "save_settings", return_value=True), \
+             patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+             patch("gui.main_window.HotspotWorker", return_value=dummy), \
+             patch("gui.main_window.QMessageBox.warning") as warning:
+            w.quit_application()
+            dummy.failed.emit("还原网卡参数失败")
+            dummy.finished.emit()
+            warning.assert_called_once()
+            self.assertEqual(warning.call_args.args[1], "无法退出")
+            self.assertIn("还原网卡参数失败", warning.call_args.args[2])
+            self.assertIn("程序未退出", warning.call_args.args[2])
+            self.assertFalse(w._quitting)
+            self.assertTrue(w._close_retry_needed)
+            self.assertEqual(w.start_button.text(), "重试关闭热点")
+            self.assertTrue(w.start_button.isEnabled())
+            self.assertIn("重试关闭热点", w.adapter_hint_label.text())
+
+    def test_small_screen_limits_window_height_and_scroll_area_reaches_content(self):
+        w = self.window
+        w.separate_ssid_checkbox.setChecked(True)
+        w.custom_mac_checkbox.setChecked(True)
+        with patch.object(MainWindow, "_available_screen_geometry", return_value=QRect(0, 0, 1366, 768)):
+            w._apply_window_height()
+            self.assertEqual(w.height(), 720)
+            self.assertLess(w.height(), w._desired_window_height())
+        w.show()
+        self.app.processEvents()
+        self.assertIs(w.centralWidget(), w.scroll_area)
+        content = w.scroll_area.widget()
+        self.assertIsNotNone(content)
+        self.assertEqual(content.objectName(), "appRoot")
+        self.assertTrue(w.scroll_area.widgetResizable())
+        self.assertGreaterEqual(w.scroll_area.verticalScrollBar().maximum(), 1)
+
+    def test_invalid_ssid_byte_length_blocks_before_start(self):
+        w = self.window
+        w.ssid_input.setText("汉" * 11)
+        w.password_input.setText("Valid123!")
+        with patch.object(w, "_start_task") as start, \
+             patch("gui.main_window.QMessageBox.warning") as warning:
+            w.toggle_hotspot()
+            start.assert_not_called()
+            warning.assert_called_once()
+            self.assertIn("32 个字节", warning.call_args.args[2])
+        w.ssid_input.setText("汉" * 10)
+        with patch.object(w, "_start_task") as start:
+            w.toggle_hotspot()
+            start.assert_called_once()
+
+    def test_start_failure_with_pending_cleanup_offers_retry_immediately(self):
+        w = self.window
+        w._task_action = "start"
+        w.hotspot.is_running = True
+        w.hotspot.pending_cleanup = True
+        with patch("gui.main_window.QMessageBox.warning"):
+            w._on_task_failed("清理未完成")
+        self.assertTrue(w._close_retry_needed)
+        w._update_controls()
+        self.assertEqual(w.start_button.text(), "重试关闭热点")
+        self.assertIn("重试关闭热点", w.adapter_hint_label.text())
+
+    def test_controls_have_buddies_and_accessible_names_for_keyboard_users(self):
+        w = self.window
+        labels = w.findChildren(QLabel)
+        for buddy in (w.adapter_combo, w.band_combo, w.ssid_input, w.password_input):
+            self.assertTrue(any(label.buddy() is buddy for label in labels))
+        self.assertEqual(w.adapter_combo.accessibleName(), "热点网卡")
+        self.assertEqual(w.band_combo.accessibleName(), "热点频段")
+        self.assertEqual(w.password_input.accessibleName(), "热点密码")
+        w.show()
+        w.activateWindow()
+        w.ssid_input.setFocus()
+        self.app.processEvents()
+        # 标签可以离开鼠标点击取得焦点；焦点徽标不再只是依赖颜色。
+        self.assertEqual(self.app.focusWidget(), w.ssid_input)
+        self.assertIn("#primaryButton:focus", MAIN_STYLE)
+        self.assertIn("#autostartCheckBox::indicator:focus", MAIN_STYLE)
 
 
 class SpeedTestVisualStateTests(unittest.TestCase):

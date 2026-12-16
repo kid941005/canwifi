@@ -593,10 +593,16 @@ def _prepare_driver_mac(adapter_guid: str, mac_address: str) -> _AdapterMacBacku
     except Exception as exc:
         try:
             _restore_driver_mac(backup)
-        except HotspotError:
-            pass
+        except HotspotError as restore_exc:
+            # 写入已经发生，但还原也失败：不能丢掉备份假装网卡已恢复。
+            error = HotspotError(
+                "已写入自定义 MAC，但重新加载热点网卡失败，且还原原驱动参数也失败："
+                f"{exc}；{restore_exc} 请保留管理员权限，并点击“重试关闭热点”完成还原。"
+            )
+            error.pending_mac_backup = backup
+            raise error from exc
         raise HotspotError(
-            "已写入自定义 MAC，但重新加载热点网卡失败，已尝试还原原驱动参数。请刷新网卡列表后重试。"
+            "已写入自定义 MAC，但重新加载热点网卡失败，已还原原驱动参数。请刷新网卡列表后重试。"
         ) from exc
     return backup
 
@@ -876,8 +882,8 @@ def _configure_and_start(runtime, manager, ssid: str, passphrase: str, target_ba
 def _validate_credentials(ssid: str, passphrase: str) -> None:
     if not ssid.strip():
         raise HotspotError("热点名称不能为空")
-    if len(ssid) > 32:
-        raise HotspotError("热点名称不能超过 32 个字符")
+    if len(ssid.encode("utf-8")) > 32:
+        raise HotspotError("热点名称的 UTF-8 编码不能超过 32 个字节（中文通常每个字占 3 个字节）")
     if len(passphrase) < 8 or len(passphrase) > 63:
         raise HotspotError("热点密码长度必须为 8–63 位")
     if not passphrase.isascii() or any(ord(char) < 32 or ord(char) > 126 for char in passphrase):
@@ -903,6 +909,8 @@ class HotspotManager:
         self.actual_bssid: Optional[str] = None
         self._mac_backup: Optional[_AdapterMacBackup] = None
         self._tethering_manager = None
+        # 启动失败后若热点未能停止或驱动 MAC 未能还原，保留清理凭据供用户重试。
+        self.pending_cleanup = False
 
     def list_adapters(self):
         """枚举可作为热点网卡的 Wi-Fi 网卡，并标记当前正在提供互联网的网卡。"""
@@ -984,6 +992,7 @@ class HotspotManager:
         manager_cls = runtime.NetworkOperatorTetheringManager
         mac_backup = None
         mac_baseline = None
+        pending_manager = None
         try:
             profile = runtime.NetworkInformation.get_internet_connection_profile()
             if profile is None:
@@ -1023,7 +1032,14 @@ class HotspotManager:
 
             target = available[chosen_guid]
             scanner_guid = _choose_band_scanner(available, chosen_guid, uplink_guid)
-            mac_backup = None
+            dns_repaired = False
+            driver_mode_changed = False
+            first_failure = None
+            final_manager = None
+            final_actual_band = None
+            final_actual_bssid = None
+            active_band = None
+            active_ssid = ssid
             if custom_mac_value is not None:
                 if scanner_guid is None:
                     raise HotspotError(
@@ -1033,17 +1049,17 @@ class HotspotManager:
                     )
                 # 先读取所选物理网卡的 WFD 虚拟地址基线，再写 NetworkAddress 并重载。
                 mac_baseline = _capture_hotspot_mac_baseline(chosen_guid)
-                mac_backup = _prepare_driver_mac(chosen_guid, custom_mac_value)
+                try:
+                    mac_backup = _prepare_driver_mac(chosen_guid, custom_mac_value)
+                except Exception as exc:
+                    # 重载失败且还原也失败时，_prepare_driver_mac 把原始备份挂在异常上。
+                    # 必须在最外层失败处理前接住它，才能保留驱动参数供重试还原。
+                    pending_backup = getattr(exc, "pending_mac_backup", None)
+                    if pending_backup is not None:
+                        mac_backup = pending_backup
+                    raise
                 target = _wait_for_wifi_adapter(runtime, chosen_guid)
                 _wait_for_adapter_physical_mac(chosen_guid, custom_mac_value)
-            dns_repaired = False
-            driver_mode_changed = False
-            first_failure = None
-            final_manager = None
-            final_actual_band = None
-            final_actual_bssid = None
-            active_band = None
-            active_ssid = ssid
 
             for index, attempt_band in enumerate(attempt_bands):
                 attempt_ssid = alt_ssid if attempt_band == "2.4" and alt_ssid is not None else ssid
@@ -1111,16 +1127,30 @@ class HotspotManager:
                                     "更新其驱动后重试；也可改选“2.4 GHz”频段。"
                                 )
                             _check_observed_band(attempt_band, attempt_actual_band)
-                    except Exception:
+                    except Exception as attempt_exc:
                         # 不要留下一个已经启动、却未登记到本管理器且 DNS/频段不合格的热点。
+                        # 如果清理本身失败，绝不能把「清理失败」当成可回退的普通启动失败：
+                        # 必须保留管理器与驱动备份，让用户重试关闭并还原。
                         try:
                             _stop_tethering_manager(runtime, manager, "清理未完成的热点")
-                        except Exception:
-                            pass
+                        except Exception as cleanup_exc:
+                            failure = (
+                                attempt_exc if isinstance(attempt_exc, HotspotError)
+                                else HotspotError(f"启动热点失败：{attempt_exc}")
+                            )
+                            combined = HotspotError(
+                                f"{failure}\n此外，关闭未完成的热点失败，热点可能仍在运行：{cleanup_exc}"
+                            )
+                            combined.pending_cleanup_manager = manager
+                            raise combined from cleanup_exc
                         raise
                 except Exception as exc:
                     if attempt_dns_repaired:
                         dns_repaired = True
+                    if getattr(exc, "pending_cleanup_manager", None) is not None:
+                        # 清理失败时禁止继续尝试下一频段（否则新尝试会覆盖待清理的管理器）。
+                        pending_manager = exc.pending_cleanup_manager
+                        raise exc
                     attempt_error = exc if isinstance(exc, HotspotError) else HotspotError(f"启动热点失败：{exc}")
                     if index + 1 < len(attempt_bands):
                         # 这次尝试的启动失败原因只用于成功回退后的说明或最终合并错误。
@@ -1132,7 +1162,9 @@ class HotspotManager:
                             f"5 GHz：{first_failure}\n"
                             f"2.4 GHz：{attempt_error}"
                         ) from exc
-                    raise attempt_error from (None if attempt_error is exc else exc)
+                    if attempt_error is exc:
+                        raise
+                    raise attempt_error from exc
                 else:
                     # 本次尝试通过全部启动、DNS 和独立频段校验，成为最终热点。
                     if attempt_dns_repaired:
@@ -1148,11 +1180,35 @@ class HotspotManager:
                 raise HotspotError("启动热点失败：没有可用的频段尝试")
         except Exception as exc:
             failure = exc if isinstance(exc, HotspotError) else HotspotError(f"启动热点失败：{exc}")
-            if mac_backup is not None:
+            pending_backup_failure = getattr(exc, "pending_mac_backup", None) is not None
+            if pending_manager is None and not pending_backup_failure and mac_backup is not None:
                 try:
                     _restore_driver_mac(mac_backup)
                 except HotspotError as restore_exc:
-                    raise HotspotError(f"{failure}\n此外，{restore_exc}") from failure
+                    failure = HotspotError(f"{failure}\n此外，{restore_exc}")
+                    pending_backup_failure = True
+            if pending_manager is not None or pending_backup_failure:
+                # 热点可能仍在运行，或自定义 MAC 仍留在驱动参数里。保留所有恢复凭据，
+                # 只有 stop_hotspot 重试成功后才会清除；create_hotspot 也必须拒绝再次启动。
+                self._tethering_manager = pending_manager
+                self.adapter_id = chosen_guid
+                self.ssid = active_ssid
+                self.passphrase = passphrase
+                self.band = band_key
+                self.effective_band = active_band
+                self.actual_band = None
+                self.fallback_from = None
+                self.fallback_reason = None
+                self.dns_repaired = dns_repaired
+                self.driver_mode_changed = driver_mode_changed
+                self.custom_mac = custom_mac_value if mac_backup is not None else None
+                self.actual_bssid = None
+                self._mac_backup = mac_backup
+                self.pending_cleanup = True
+                self.is_running = True
+                if failure is exc:
+                    raise
+                raise failure from exc
             if failure is exc:
                 raise
             raise failure from exc
@@ -1171,26 +1227,29 @@ class HotspotManager:
         self.custom_mac = custom_mac_value
         self.actual_bssid = final_actual_bssid
         self._mac_backup = mac_backup
+        self.pending_cleanup = False
         self.is_running = True
 
     def stop_hotspot(self) -> None:
-        """用启动时的同一个热点管理器停止热点，失败时抛出 HotspotError。"""
-        if self._tethering_manager is None:
+        """停止本管理器创建/遗留的热点并还原 MAC；任一步失败都保留状态供重试。"""
+        if self._tethering_manager is None and self._mac_backup is None:
             self.is_running = False
+            self.pending_cleanup = False
             return
 
         manager = self._tethering_manager
-        runtime = _get_runtime()
-        try:
-            _stop_tethering_manager(runtime, manager, "停止热点")
-        except HotspotError:
-            raise
-        except Exception as exc:
-            raise HotspotError(f"停止热点失败：{exc}") from exc
+        if manager is not None:
+            try:
+                runtime = _get_runtime()
+                _stop_tethering_manager(runtime, manager, "停止热点")
+            except HotspotError:
+                raise
+            except Exception as exc:
+                raise HotspotError(f"停止热点失败：{exc}") from exc
 
         backup = self._mac_backup
         if backup is not None:
-            # 还原失败时保留运行状态和备份，界面可再次点击关闭以重试还原。
+            # 还原失败时保留两个恢复凭据，界面可再次点击关闭以重试还原。
             _restore_driver_mac(backup)
 
         self._tethering_manager = None
@@ -1207,6 +1266,7 @@ class HotspotManager:
         self.custom_mac = None
         self.actual_bssid = None
         self._mac_backup = None
+        self.pending_cleanup = False
         self.is_running = False
 
 
@@ -1219,12 +1279,18 @@ def hotspot_is_active() -> Optional[bool]:
         if profile is None:
             return None
         off = runtime.TetheringOperationalState.OFF
+        checked = 0
         for _guid, wifi_adapter in _enumerate_wifi_adapters(runtime):
             manager = runtime.NetworkOperatorTetheringManager.create_from_connection_profile(
                 profile, wifi_adapter.network_adapter
             )
-            if manager is not None and manager.tethering_operational_state != off:
+            if manager is None:
+                return None
+            checked += 1
+            if manager.tethering_operational_state != off:
                 return True
-        return False
+        # 没有网卡、或任一管理器无法读取时，都不能证明热点已全部关闭；
+        # 只有所有有效管理器都明确回报 OFF 才返回 False。
+        return False if checked else None
     except Exception:
         return None

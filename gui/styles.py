@@ -20,6 +20,34 @@ QMainWindow, QDialog {
     background-color: #F3F5F9;
 }
 
+/* 滚动区只负责在小屏提供纵向滚动，不改变正常尺寸下的卡片外观。 */
+QScrollArea#contentScroll {
+    background: transparent;
+    border: none;
+}
+QScrollArea#contentScroll > QWidget > QWidget {
+    background: transparent;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 6px 1px;
+}
+QScrollBar::handle:vertical {
+    background: #CBD5E1;
+    border-radius: 3px;
+    min-height: 28px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #94A3B8;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+
 QWidget {
     font-family: 'Microsoft YaHei UI';
     color: #0F172A;
@@ -125,7 +153,7 @@ QToolTip {
 }
 
 #sectionMeta {
-    color: #94A3B8;
+    color: #64748B;
     font-size: 11px;
 }
 
@@ -406,7 +434,7 @@ QComboBox QAbstractItemView::item {
 }
 
 #copyrightLabel {
-    color: #94A3B8;
+    color: #64748B;
     font-size: 11px;
 }
 
@@ -640,6 +668,23 @@ QMessageBox QPushButton:default {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #F97316, stop:1 #FBBF24);
     border-radius: 4px;
 }
+/* ---------- 键盘焦点（与鼠标悬停分开，保证 Tab 导航可见） ---------- */
+#primaryButton:focus, #speedPrimaryButton:focus, #secondaryButton:focus, #speedTestButton:focus {
+    border: 2px solid #0F172A;
+}
+#primaryButton[variant="danger"]:focus {
+    border-color: #FFFFFF;
+}
+#speedPrimaryButton[variant="stop"]:focus {
+    border-color: #0F172A;
+}
+#togglePasswordButton:focus {
+    border: 2px solid #F97316;
+}
+#autostartCheckBox::indicator:focus, #separateSsidCheckBox::indicator:focus, #customMacCheckBox::indicator:focus {
+    border: 2px solid #0F172A;
+}
+
 """.replace("__CHEVRON__", chevron).replace("__CHECK__", check)
 
 

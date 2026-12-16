@@ -108,6 +108,72 @@ class FakeClock:
         return next(self.values)
 
 
+class SharedRateDownloadNetwork:
+    """A fake link whose aggregate download rate is hard-capped in bytes/second."""
+
+    def __init__(self, bytes_per_second=1_000_000, body_size=131072, chunk_size=16384):
+        self.bytes_per_second = bytes_per_second
+        self.body_size = body_size
+        self.chunk_size = chunk_size
+        self._lock = threading.Lock()
+        self._next_slot = time.perf_counter()
+        self.connect_times = []
+        self.first_byte_at = None
+        self.connections = []
+
+    def connect(self, *args, **kwargs):
+        connection = SharedRateConnection(self)
+        with self._lock:
+            self.connect_times.append(time.perf_counter())
+            self.connections.append(connection)
+        return connection
+
+    def acquire(self, byte_count):
+        with self._lock:
+            now = time.perf_counter()
+            start = max(now, self._next_slot)
+            self._next_slot = start + byte_count / self.bytes_per_second
+            finish = self._next_slot
+        if finish > now:
+            time.sleep(finish - now)
+
+    def note_byte(self):
+        with self._lock:
+            if self.first_byte_at is None:
+                self.first_byte_at = time.perf_counter()
+
+
+class SharedRateConnection:
+    def __init__(self, network):
+        self.network = network
+        self.closed = False
+
+    def request(self, method, path, headers=None):
+        assert method == "GET" and path == speedtest.DOWNLOAD_PATH
+
+    def getresponse(self):
+        return SharedRateResponse(self.network)
+
+    def close(self):
+        self.closed = True
+
+
+class SharedRateResponse:
+    def __init__(self, network):
+        self.network = network
+        self.status = 200
+        self.remaining = network.body_size
+
+    def read(self, amount):
+        take = min(amount, self.remaining, self.network.chunk_size)
+        if take <= 0:
+            return b""
+        self.network.acquire(take)
+        self.remaining -= take
+        self.network.note_byte()
+        return b"x" * take
+
+
 class LatencyConnection:
     def __init__(self):
         self.requests = []
@@ -248,8 +314,8 @@ class SpeedTestCoreTests(unittest.TestCase):
         result, _ = self._run_short(network)
         self.assertGreater(result.upload_mbps, 0.0)
         self.assertGreater(network.successful_uploads, 0)
-        # 各线程是否来得及完成第 4 轮取决于调度；这里只验证失败线程没有拖累其他线程。
-        self.assertLessEqual(network.successful_uploads, 4)
+        # 失败线程没有拖累其他线程，成功线程也不能越过整块单线程上限。
+        self.assertLessEqual(network.successful_uploads, 3)
 
     def test_all_download_workers_failing_is_an_error_not_zero_result(self):
         network = FakeCloudflare(fail_download_slots={0, 1}, fail_upload_slots={0, 1})
@@ -326,6 +392,196 @@ class SpeedTestCoreTests(unittest.TestCase):
         self.assertEqual(leaked, [])
         self.assertFalse(any(path == speedtest.UPLOAD_PATH for _, path, _ in network.requests))
         self.assertTrue(all(conn.closed for conn in network.connections))
+
+    def test_slow_thread_start_stays_within_shared_link_capacity_and_after_started(self):
+        network = SharedRateDownloadNetwork(bytes_per_second=1_000_000)
+        real_thread = threading.Thread
+        real_window = speedtest._TransferWindow
+        windows = []
+
+        class SlowStartThread:
+            def __init__(self, *args, **kwargs):
+                self._inner = real_thread(*args, **kwargs)
+
+            def start(self):
+                time.sleep(0.25)
+                self._inner.start()
+
+            def is_alive(self):
+                return self._inner.is_alive()
+
+            def join(self, *args, **kwargs):
+                return self._inner.join(*args, **kwargs)
+
+        def capture_window(*args, **kwargs):
+            window = real_window(*args, **kwargs)
+            windows.append(window)
+            return window
+
+        with patch.object(speedtest, "_new_connection", side_effect=network.connect), \
+             patch.object(speedtest, "_TransferWindow", side_effect=capture_window), \
+             patch.object(speedtest.threading, "Thread", SlowStartThread), \
+             patch.object(speedtest, "DOWNLOAD_THREADS", 2), \
+             patch.object(speedtest, "DOWNLOAD_BYTES_PER_REQUEST", 131072), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", 1.0), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.01):
+            mbps = speedtest._download_test(threading.Event(), 1.0, None)
+
+        self.assertEqual(len(windows), 1)
+        started_at = windows[0].started_at
+        self.assertIsNotNone(started_at)
+        self.assertEqual(len(network.connect_times), 2)
+        self.assertTrue(all(at >= started_at for at in network.connect_times))
+        self.assertIsNotNone(network.first_byte_at)
+        self.assertGreaterEqual(network.first_byte_at, started_at)
+        # 1,000,000 B/s = 8.0 Mbps；容差只留给计时精度，旧实现会在慢启动下测得约 14.7 Mbps。
+        self.assertGreater(mbps, 0.0)
+        self.assertLessEqual(mbps, 8.0 * 1.15)
+        self.assertTrue(all(conn.closed for conn in network.connections))
+
+    def test_blocked_download_read_after_deadline_stays_out_of_elapsed_time(self):
+        duration = 0.2
+        connections = []
+
+        class StallingResponse:
+            def __init__(self):
+                self.status = 200
+                self.calls = 0
+
+            def read(self, amount):
+                self.calls += 1
+                if self.calls <= 5:
+                    return b"x" * 65536
+                # 到点后的收尾读：join 会等待它，但这段时间不属于测量窗口。
+                time.sleep(0.5)
+                return b""
+
+        class StallingConnection:
+            closed = False
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return StallingResponse()
+
+            def close(self):
+                self.closed = True
+
+        def connect(*args, **kwargs):
+            connection = StallingConnection()
+            connections.append(connection)
+            return connection
+
+        wall_started = time.perf_counter()
+        with patch.object(speedtest, "_new_connection", side_effect=connect), \
+             patch.object(speedtest, "DOWNLOAD_THREADS", 1), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", duration), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.01):
+            mbps = speedtest._download_test(threading.Event(), 1.0, None)
+        wall_time = time.perf_counter() - wall_started
+        expected = 5 * 65536 * 8 / duration / 1_000_000
+        self.assertGreater(wall_time, 0.4)
+        self.assertAlmostEqual(mbps, expected, places=5)
+        self.assertTrue(connections and all(conn.closed for conn in connections))
+
+    def test_blocked_upload_response_after_deadline_is_not_counted_or_in_elapsed_time(self):
+        duration = 0.3
+        network = FakeCloudflare()
+        original_getresponse = FakeConnection.getresponse
+        state = {"responses": 0}
+
+        def slow_third_response(connection):
+            network = connection.network
+            if connection.path != speedtest.UPLOAD_PATH:
+                return original_getresponse(connection)
+            state["responses"] += 1
+            if state["responses"] >= 3:
+                # 第三个块已经发送，但响应越过测量截止时刻才返回。
+                time.sleep(0.6)
+            return FakeResponse(200)
+
+        wall_started = time.perf_counter()
+        with patch.object(speedtest, "_new_connection", side_effect=network.connect), \
+             patch.object(FakeConnection, "getresponse", slow_third_response), \
+             patch.object(speedtest, "UPLOAD_THREADS", 1), \
+             patch.object(speedtest, "UPLOAD_BYTES_PER_THREAD", 1_000_000), \
+             patch.object(speedtest, "UPLOAD_DURATION", duration), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.01):
+            mbps = speedtest._upload_test(threading.Event(), 1.0, 1.0, None)
+        wall_time = time.perf_counter() - wall_started
+        self.assertEqual(state["responses"], 3)
+        self.assertGreater(wall_time, 0.55)
+        self.assertAlmostEqual(mbps, 2 * 256_000 * 8 / duration / 1_000_000, places=5)
+        self.assertTrue(all(conn.closed for conn in network.connections))
+
+    def test_upload_cap_and_progress_budget_use_whole_blocks_only(self):
+        network = FakeCloudflare()
+        events = []
+        with patch.object(speedtest, "_new_connection", side_effect=network.connect), \
+             patch.object(speedtest, "UPLOAD_THREADS", 2), \
+             patch.object(speedtest, "UPLOAD_BYTES_PER_THREAD", 1_000_000), \
+             patch.object(speedtest, "UPLOAD_DURATION", 2.0), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.01):
+            mbps = speedtest._upload_test(threading.Event(), 1.0, 1.0, events.append)
+            blocks_per_thread = speedtest.UPLOAD_BYTES_PER_THREAD // speedtest.UPLOAD_BLOCK_SIZE
+            budget = blocks_per_thread * speedtest.UPLOAD_BLOCK_SIZE * speedtest.UPLOAD_THREADS
+            self.assertEqual(speedtest._upload_max_total_bytes(), budget)
+            self.assertLess(speedtest._upload_percent(1_000_000), 99)
+            self.assertEqual(speedtest._upload_percent(budget), 99)
+        self.assertGreater(mbps, 0.0)
+        self.assertEqual(network.successful_uploads, 2 * 3)
+        self.assertLessEqual(network.successful_uploads * speedtest.UPLOAD_BLOCK_SIZE, 2_000_000)
+        self.assertLessEqual(network.successful_uploads * speedtest.UPLOAD_BLOCK_SIZE, budget)
+        self.assertTrue(all(55 <= event.percent <= 99 for event in events))
+        self.assertTrue(all(conn.closed for conn in network.connections))
+
+    def test_upload_progress_percent_tracks_actual_default_budget(self):
+        budget = speedtest._upload_max_total_bytes()
+        self.assertEqual(budget, 99_328_000)
+        self.assertEqual(speedtest._upload_percent(0), 55)
+        self.assertLess(speedtest._upload_percent(20_000_000), 99)
+        self.assertEqual(speedtest._upload_percent(budget - 1), 99)
+        self.assertEqual(speedtest._upload_percent(budget), 99)
+
+    def test_thread_start_failure_releases_gate_and_joins_started_worker(self):
+        real_thread = threading.Thread
+        created = []
+        connections = []
+
+        class FailSecondStartThread:
+            def __init__(self, *args, **kwargs):
+                self._inner = real_thread(*args, **kwargs)
+                self.index = len(created)
+                created.append(self)
+
+            def start(self):
+                if self.index == 1:
+                    raise RuntimeError("simulated thread start failure")
+                self._inner.start()
+
+            def is_alive(self):
+                return self._inner.is_alive()
+
+            def join(self, *args, **kwargs):
+                return self._inner.join(*args, **kwargs)
+
+        def connect(*args, **kwargs):
+            connections.append(1)
+            raise AssertionError("worker must not connect before the gate opens")
+
+        with patch.object(speedtest, "_new_connection", side_effect=connect), \
+             patch.object(speedtest.threading, "Thread", FailSecondStartThread), \
+             patch.object(speedtest, "DOWNLOAD_THREADS", 2), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", 1.0):
+            with self.assertRaises(RuntimeError) as caught:
+                speedtest._download_test(threading.Event(), 1.0, None)
+        self.assertIn("simulated thread start failure", str(caught.exception))
+        self.assertEqual(len(created), 2)
+        self.assertFalse(created[0].is_alive(), "the already-started waiter must be woken and joined")
+        self.assertEqual(connections, [])
+        leaked = [item.name for item in threading.enumerate() if item.name.startswith("canwifi-speed-")]
+        self.assertEqual(leaked, [])
 
 
 if __name__ == "__main__":

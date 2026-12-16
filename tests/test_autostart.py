@@ -26,6 +26,58 @@ def _result(code=0, stdout=b"", stderr=b"", text=None):
     return _ProcessResult(code, stdout, stderr)
 
 
+class FakeTaskScheduler:
+    """Small offline model of the three schtasks operations used by autostart."""
+
+    def __init__(self, *, task_xml=None, listed_names=None, query_error=None,
+                 list_error=None, delete_error=None, create_error=None,
+                 delete_removes_task=True):
+        self.task_xml = task_xml
+        self._listed_names = listed_names
+        self.query_error = query_error
+        self.list_error = list_error
+        self.delete_error = delete_error
+        self.create_error = create_error
+        self.delete_removes_task = delete_removes_task
+        self.calls = []
+
+    @property
+    def listed_names(self):
+        if self._listed_names is not None:
+            return list(self._listed_names)
+        return [autostart.TASK_NAME] if self.task_xml is not None else []
+
+    def __call__(self, args, timeout=20.0):
+        args = list(args)
+        self.calls.append(args)
+        if args[:1] == ["/Query"] and "/XML" in args:
+            if self.query_error is not None:
+                return self.query_error
+            if self.task_xml is not None:
+                return _result(0, text=self.task_xml)
+            return _result(1, stderr=b"ERROR: The system cannot find the file specified.")
+        if args == ["/Query", "/FO", "CSV", "/NH"]:
+            if self.list_error is not None:
+                return self.list_error
+            lines = ['"' + name.replace('"', '""') + '","N/A","Ready"'
+                     for name in self.listed_names]
+            payload = "\r\n".join(lines)
+            if payload:
+                payload += "\r\n"
+            return _result(0, stdout=payload.encode("utf-8"))
+        if args[:1] == ["/Delete"]:
+            if self.delete_error is not None:
+                return self.delete_error
+            if self.delete_removes_task:
+                self.task_xml = None
+            return _result(0, text="SUCCESS")
+        if args[:1] == ["/Create"]:
+            if self.create_error is not None:
+                return self.create_error
+            return _result(0, text="SUCCESS")
+        raise AssertionError(args)
+
+
 class TaskDefinitionTests(unittest.TestCase):
     def test_logon_task_is_interactive_highest_and_not_auto_starting_hotspot(self):
         root = ET.fromstring(_xml())
@@ -121,10 +173,31 @@ class TaskDefinitionTests(unittest.TestCase):
 class SchtasksOperationTests(unittest.TestCase):
     @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
     def test_missing_task_is_reported_as_not_installed(self):
-        with patch.object(autostart, "_run", return_value=_result(1)) as run:
+        fake = FakeTaskScheduler(
+            query_error=_result(1, stderr=b"ERROR: The system cannot find the file specified."),
+            listed_names=[r"\Microsoft\Windows\ScheduledTask",
+                          r"\Other\LiteWifi Autostart UnitTest"],
+        )
+        with patch.object(autostart, "_run", side_effect=fake):
             status = autostart.get_autostart_status(TARGET)
         self.assertFalse(status.installed or status.enabled or status.is_active)
-        self.assertEqual(run.call_args.args[0], ["/Query", "/TN", autostart.TASK_NAME, "/XML", "ONE"])
+        self.assertEqual(fake.calls, [
+            ["/Query", "/TN", autostart.TASK_NAME, "/XML", "ONE"],
+            ["/Query", "/FO", "CSV", "/NH"],
+        ])
+
+    def test_task_listing_match_is_exact_and_ignores_subfolders_or_prefixes(self):
+        name = "LiteWifi Autostart Listing Test"
+        others = (
+            '"\\Other\\' + name + '","N/A","Ready"\r\n'
+            '"' + name + ' Old","N/A","Ready"\r\n'
+            '"\\Other,' + name + '","N/A","Ready"\r\n'
+        ).encode("utf-8")
+        self.assertFalse(autostart._task_list_contains(others, name))
+        root = ('"\\' + name + '","N/A","Ready"\r\n').encode("utf-8")
+        self.assertTrue(autostart._task_list_contains(root, name))
+        no_leading_slash = ('"' + name + '","N/A","Ready"\r\n').encode("utf-8")
+        self.assertTrue(autostart._task_list_contains(no_leading_slash, name))
 
     @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
     @patch.object(autostart, "_current_user_name", return_value=USER)
@@ -186,19 +259,28 @@ class SchtasksOperationTests(unittest.TestCase):
 
     @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
     def test_disable_deletes_only_named_task_then_confirms_it_is_gone(self):
-        replies = iter([_result(0, text="SUCCESS"), _result(1)])
+        replies = iter([_result(0, text="SUCCESS"), _result(1), _result(0)])
         with patch.object(autostart, "_run", side_effect=lambda args, timeout=20.0: next(replies)) as run:
             status = autostart.set_autostart(False, TARGET)
         self.assertFalse(status.installed)
         self.assertEqual(run.call_args_list[0].args[0], ["/Delete", "/TN", autostart.TASK_NAME, "/F"])
         self.assertEqual(run.call_args_list[1].args[0], ["/Query", "/TN", autostart.TASK_NAME, "/XML", "ONE"])
+        self.assertEqual(run.call_args_list[2].args[0], ["/Query", "/FO", "CSV", "/NH"])
 
     @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
     def test_already_missing_task_is_idempotent_even_if_delete_says_not_found(self):
-        replies = iter([_result(1, stderr=b"not found"), _result(1), _result(1)])
-        with patch.object(autostart, "_run", side_effect=lambda args, timeout=20.0: next(replies)):
+        fake = FakeTaskScheduler(
+            delete_error=_result(1, stderr=b"ERROR: The system cannot find the file specified."),
+        )
+        with patch.object(autostart, "_run", side_effect=fake):
             status = autostart.set_autostart(False, TARGET)
         self.assertFalse(status.installed)
+        query = ["/Query", "/TN", autostart.TASK_NAME, "/XML", "ONE"]
+        listing = ["/Query", "/FO", "CSV", "/NH"]
+        self.assertEqual(fake.calls, [
+            ["/Delete", "/TN", autostart.TASK_NAME, "/F"],
+            query, listing, query, listing,
+        ])
 
     @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
     def test_delete_failure_that_leaves_task_present_is_reported(self):
@@ -208,6 +290,129 @@ class SchtasksOperationTests(unittest.TestCase):
                 autostart.set_autostart(False, TARGET)
         self.assertIn("无法关闭开机自启", str(caught.exception))
         self.assertIn("Access is denied", str(caught.exception))
+
+    @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
+    def test_query_failure_without_a_successful_listing_raises_instead_of_uninstalled(self):
+        fake = FakeTaskScheduler(
+            query_error=_result(1, stderr=b"ERROR: Access is denied."),
+            list_error=_result(1, stderr=b"ERROR: Access is denied."),
+        )
+        with patch.object(autostart, "_run", side_effect=fake):
+            with self.assertRaises(AutostartError) as caught:
+                autostart.get_autostart_status(TARGET)
+        message = str(caught.exception)
+        self.assertIn("无法确认开机自启任务的状态", message)
+        self.assertIn("管理员", message)
+        self.assertIn("任务查询返回", message)
+        self.assertIn("任务列表返回", message)
+        self.assertIn("Access is denied", message)
+        self.assertEqual(len(fake.calls), 2)
+
+    @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
+    def test_query_failure_for_task_still_in_listing_raises_instead_of_uninstalled(self):
+        fake = FakeTaskScheduler(
+            task_xml=_xml(),
+            query_error=_result(1, stderr=b"ERROR: Access is denied."),
+        )
+        with patch.object(autostart, "_run", side_effect=fake):
+            with self.assertRaises(AutostartError) as caught:
+                autostart.get_autostart_status(TARGET)
+        message = str(caught.exception)
+        self.assertIn("仍存在开机自启任务", message)
+        self.assertIn("无法读取其定义", message)
+        self.assertIn("Access is denied", message)
+
+    @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
+    def test_clean_listing_with_only_lookalike_names_confirms_not_installed(self):
+        fake = FakeTaskScheduler(
+            query_error=_result(1, stderr=b"ERROR: The system cannot find the file specified."),
+            listed_names=[r"\Other\LiteWifi Autostart UnitTest",
+                          r"\LiteWifi Autostart UnitTest Old",
+                          r"\Microsoft\Windows\Defrag\ScheduledDefrag"],
+        )
+        with patch.object(autostart, "_run", side_effect=fake):
+            status = autostart.get_autostart_status(TARGET)
+        self.assertFalse(status.installed)
+        self.assertEqual(len(fake.calls), 2)
+
+    @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
+    def test_delete_failure_and_failed_readback_raises_without_claiming_success(self):
+        original = _xml()
+        fake = FakeTaskScheduler(
+            task_xml=original,
+            delete_error=_result(1, stderr=b"ERROR: Access is denied."),
+            query_error=_result(1, stderr=b"ERROR: Access is denied."),
+            list_error=_result(1, stderr=b"ERROR: Access is denied."),
+        )
+        with patch.object(autostart, "_run", side_effect=fake):
+            with self.assertRaises(AutostartError) as caught:
+                autostart.set_autostart(False, TARGET)
+        message = str(caught.exception)
+        self.assertIn("无法关闭开机自启", message)
+        self.assertIn("且无法确认系统任务是否仍然存在", message)
+        self.assertIn("管理员", message)
+        self.assertIn("删除返回", message)
+        self.assertIn("状态回读失败", message)
+        self.assertIn("Access is denied", message)
+        self.assertEqual(fake.task_xml, original)
+        self.assertEqual(len(fake.calls), 3)
+
+    @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
+    def test_delete_failure_with_task_listed_after_inaccessible_readback_raises(self):
+        fake = FakeTaskScheduler(
+            task_xml=_xml(),
+            delete_error=_result(1, stderr=b"ERROR: Access is denied."),
+            query_error=_result(1, stderr=b"ERROR: Access is denied."),
+        )
+        with patch.object(autostart, "_run", side_effect=fake):
+            with self.assertRaises(AutostartError) as caught:
+                autostart.set_autostart(False, TARGET)
+        message = str(caught.exception)
+        self.assertIn("无法关闭开机自启", message)
+        self.assertIn("仍存在开机自启任务", message)
+        self.assertIn("Access is denied", message)
+        self.assertIsNotNone(fake.task_xml)
+
+    @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
+    def test_post_delete_readback_failure_is_not_reported_as_disabled(self):
+        fake = FakeTaskScheduler(
+            task_xml=_xml(),
+            delete_removes_task=False,
+            query_error=_result(1, stderr=b"ERROR: Access is denied."),
+            list_error=_result(1, stderr=b"ERROR: Access is denied."),
+        )
+        with patch.object(autostart, "_run", side_effect=fake):
+            with self.assertRaises(AutostartError) as caught:
+                autostart.set_autostart(False, TARGET)
+        message = str(caught.exception)
+        self.assertIn("无法确认开机自启任务的状态", message)
+        self.assertNotIn("已请求关闭开机自启", message)
+        self.assertEqual(fake.calls[0], ["/Delete", "/TN", autostart.TASK_NAME, "/F"])
+        self.assertEqual(len(fake.calls), 3)
+
+    @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
+    def test_disable_raises_when_delete_reports_success_but_task_remains(self):
+        fake = FakeTaskScheduler(task_xml=_xml(), delete_removes_task=False)
+        with patch.object(autostart, "_run", side_effect=fake):
+            with self.assertRaises(AutostartError) as caught:
+                autostart.set_autostart(False, TARGET)
+        self.assertIn("已请求关闭开机自启，但系统任务仍存在", str(caught.exception))
+        self.assertEqual(len(fake.calls), 2)
+
+    @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
+    @patch.object(autostart, "_current_user_name", return_value=USER)
+    def test_enable_readback_failure_after_create_is_not_reported_active(self, _user):
+        fake = FakeTaskScheduler(
+            query_error=_result(1, stderr=b"ERROR: Access is denied."),
+            list_error=_result(1, stderr=b"ERROR: Access is denied."),
+        )
+        with patch.object(autostart, "_run", side_effect=fake):
+            with self.assertRaises(AutostartError) as caught:
+                autostart.set_autostart(True, TARGET)
+        message = str(caught.exception)
+        self.assertIn("无法确认开机自启任务的状态", message)
+        self.assertEqual(fake.calls[0][0], "/Create")
+        self.assertEqual(len(fake.calls), 3)
 
     def test_missing_schtasks_has_readable_error(self):
         with patch.object(autostart.subprocess, "run", side_effect=FileNotFoundError("schtasks")):

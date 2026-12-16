@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 import subprocess
 import sys
@@ -232,22 +234,69 @@ def parse_task_xml(xml_text: str, target: Optional[AutostartTarget] = None) -> A
     )
 
 
+def _task_list_contains(stdout: bytes, task_name: Optional[str] = None) -> bool:
+    """Match an exact root task name in successful ``schtasks /Query /FO CSV /NH`` output."""
+    if task_name is None:
+        task_name = TASK_NAME
+    wanted = task_name.lstrip("\\").casefold()
+    rows = csv.reader(io.StringIO(_decode(stdout), newline=""))
+    for row in rows:
+        if not row:
+            continue
+        name = row[0].strip().lstrip("\\").casefold()
+        if name == wanted:
+            return True
+    return False
+
+
+def _missing_status_or_raise(query_result: _ProcessResult) -> AutostartStatus:
+    """Return not-installed only after a clean, successful task-list readback proves absence.
+
+    A failed by-name query alone is not proof: access denied, an unavailable Task
+    Scheduler and a malformed task can all produce a non-zero exit code.  In those
+    cases an error is surfaced instead of pretending autostart is disabled.
+    """
+    listing = _run(["/Query", "/FO", "CSV", "/NH"])
+    listing_ok = (listing.returncode == 0
+                  and not _decode(listing.stderr).strip())
+    if not listing_ok:
+        raise AutostartError(
+            "无法确认开机自启任务的状态。请确认以管理员身份运行本工具，然后重试。"
+            f" 任务查询返回：{_detail(query_result)}；任务列表返回：{_detail(listing)}"
+        )
+    if _task_list_contains(listing.stdout, TASK_NAME):
+        raise AutostartError(
+            "Windows 任务计划中仍存在开机自启任务，但无法读取其定义。"
+            "请确认以管理员身份运行本工具，然后重试。"
+            f" Windows 返回：{_detail(query_result)}"
+        )
+    # 按名称读取失败，但完整任务列表成功返回且不含目标：才可确认任务不存在。
+    return AutostartStatus(False, False, False)
+
+
 def get_autostart_status(target: Optional[AutostartTarget] = None) -> AutostartStatus:
-    """查询真实任务；任务不存在返回未安装，其它 schtasks 失败不误报为已启用。"""
+    """查询真实任务；仅凭成功的任务列表确认不存在才返回未安装，其余失败抛异常。"""
     if target is None:
         target = current_target()
     result = _run(["/Query", "/TN", TASK_NAME, "/XML", "ONE"])
     if result.returncode != 0:
-        # 对当前用户任务的查询在不存在时返回非零；不把无法读取的未知任务误显示为开启。
-        return AutostartStatus(False, False, False)
+        return _missing_status_or_raise(result)
     return parse_task_xml(_decode(result.stdout), target)
 
 
 def _remove_task() -> None:
     result = _run(["/Delete", "/TN", TASK_NAME, "/F"])
     if result.returncode != 0:
-        # 可能已被用户/系统移除；以后续真实查询为准，不把“已不存在”误报为删除失败。
-        if not get_autostart_status().installed:
+        # 可能已被用户/系统移除；只有回读可靠确认不存在才按幂等成功处理。
+        try:
+            still_installed = get_autostart_status().installed
+        except AutostartError as exc:
+            raise AutostartError(
+                "无法关闭开机自启，且无法确认系统任务是否仍然存在。"
+                "请确认以管理员身份运行本工具，然后重试。"
+                f" 删除返回：{_detail(result)}；状态回读失败：{exc}"
+            ) from exc
+        if not still_installed:
             return
         raise AutostartError(
             "无法关闭开机自启。请确认以管理员身份运行本工具，然后重试。"

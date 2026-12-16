@@ -227,10 +227,14 @@ class HotspotManagerTests(unittest.TestCase):
     def test_credentials_are_validated(self):
         hotspot._validate_credentials("a", "12345678")
         hotspot._validate_credentials("x" * 32, "!" * 63)
+        hotspot._validate_credentials("汉" * 10, "TestPass123")  # 30 bytes
+        hotspot._validate_credentials("wifi-" + "汉" * 9, "TestPass123")  # 32 bytes
+        hotspot._validate_credentials("x" * 32, "TestPass123")
         invalid = [
             ("", "12345678"),
             ("   ", "12345678"),
             ("x" * 33, "12345678"),
+            ("汉" * 11, "TestPass123"),  # 33 bytes, only 11 characters
             ("name", "1234567"),
             ("name", "x" * 64),
             ("name", "密码密码密码密码"),
@@ -889,17 +893,138 @@ class HotspotManagerTests(unittest.TestCase):
             self.assertFalse(manager.is_running)
             self.assertIsNone(manager._mac_backup)
 
-    def test_custom_mac_failure_reports_restore_failure_without_hiding_cause(self):
+    def test_custom_mac_failure_reports_restore_failure_and_retains_backup_for_retry(self):
         backup = hotspot._AdapterMacBackup(USB_ID, "0015", False)
         self.wait_adapter.return_value = self.usb_adapter
         with patch.object(hotspot, "_prepare_driver_mac", return_value=backup), \
              patch.object(hotspot, "_wait_for_adapter_physical_mac", side_effect=HotspotError("驱动报告地址不符")), \
-             patch.object(hotspot, "_restore_driver_mac", side_effect=HotspotError("还原驱动参数失败")):
+             patch.object(hotspot, "_restore_driver_mac", side_effect=[HotspotError("还原驱动参数失败"), None]) as restore:
             manager = HotspotManager()
             with self.assertRaises(HotspotError) as caught:
                 manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5", custom_mac="20:0D:B0:45:23:C0")
             self.assertIn("驱动报告地址不符", str(caught.exception))
             self.assertIn("还原驱动参数失败", str(caught.exception))
+            # 启动失败且热点从未创建，但 MAC 参数尚未还原：保留备份并要求重试关闭。
+            self.assertTrue(manager.is_running)
+            self.assertTrue(manager.pending_cleanup)
+            self.assertIsNone(manager._tethering_manager)
+            self.assertIs(manager._mac_backup, backup)
+            self.assertEqual(manager.custom_mac, "20:0D:B0:45:23:C0")
+            self.assertIsNone(manager.actual_bssid)
+            with self.assertRaisesRegex(HotspotError, "热点已经在运行"):
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5", custom_mac="20:0D:B0:45:23:C0")
+            manager.stop_hotspot()
+            self.assertEqual(restore.call_count, 2)
+        self.assertFalse(manager.is_running)
+        self.assertFalse(manager.pending_cleanup)
+        self.assertIsNone(manager._mac_backup)
+        self.assertIsNone(manager.custom_mac)
+        self.assertIsNone(manager.adapter_id)
+        self.assertEqual(FakeTetheringManager.created, [])
+
+    def test_cleanup_failure_does_not_fallback_and_retains_manager_for_retry(self):
+        manager = HotspotManager()
+        real_stop = hotspot._stop_tethering_manager
+
+        def flaky_stop(runtime, tethering, what):
+            if what == "清理未完成的热点":
+                raise HotspotError("模拟清理失败")
+            return real_stop(runtime, tethering, what)
+
+        # _verify_actual_band 在本测试夹具中返回 None：5 GHz 已启动但无法确认频段，
+        # 应用必须尝试清理。清理也失败时不能继续 2.4 GHz，否则会丢失待清理对象。
+        with patch.object(hotspot, "_stop_tethering_manager", side_effect=flaky_stop):
+            with self.assertRaises(HotspotError) as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "auto")
+        self.assertIn("无法确认实际频段", str(caught.exception))
+        self.assertIn("关闭未完成的热点失败", str(caught.exception))
+        self.assertIn("模拟清理失败", str(caught.exception))
+        self.assertEqual(len(FakeTetheringManager.created), 1)
+        only = FakeTetheringManager.instances[0]
+        self.assertEqual(only.tethering_operational_state, TetheringOperationalState.ON)
+        self.assertTrue(manager.is_running)
+        self.assertTrue(manager.pending_cleanup)
+        self.assertIs(manager._tethering_manager, only)
+        self.assertEqual(manager.adapter_id, USB_ID)
+        self.assertEqual(manager.ssid, "LiteWifi-Test")
+        self.assertEqual(manager.band, "auto")
+        self.assertIsNone(manager.effective_band)
+        self.assertIsNone(manager.actual_band)
+        with self.assertRaisesRegex(HotspotError, "热点已经在运行"):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "auto")
+
+        # 不再有清理故障时，重试关闭应停止原来的那个管理器并清除全部待办状态。
+        manager.stop_hotspot()
+        self.assertEqual(only.tethering_operational_state, TetheringOperationalState.OFF)
+        self.assertFalse(manager.is_running)
+        self.assertFalse(manager.pending_cleanup)
+        self.assertIsNone(manager._tethering_manager)
+        self.assertIsNone(manager.adapter_id)
+
+    def test_cleanup_failure_with_custom_mac_keeps_backup_until_retry_stops_and_restores(self):
+        backup = hotspot._AdapterMacBackup(USB_ID, "0015", False)
+        observation = SimpleNamespace(band="2.4", bssid="20:0D:B0:45:23:C3")
+        p_prepare, p_confirm, p_observe = self._accept_custom_mac_start(backup, observation)
+
+        def flaky_stop(runtime, tethering, what):
+            if what == "清理未完成的热点":
+                raise HotspotError("模拟驱动忙，暂不能停止")
+            if tethering.tethering_operational_state != runtime.TetheringOperationalState.OFF:
+                result = hotspot._wait(tethering.stop_tethering_async())
+                hotspot._check_result(result, what)
+                hotspot._wait_for_state(tethering, runtime.TetheringOperationalState.OFF)
+
+        with p_prepare, p_confirm, p_observe, \
+             patch.object(hotspot, "_stop_tethering_manager", side_effect=flaky_stop), \
+             patch.object(hotspot, "_restore_driver_mac") as restore:
+            manager = HotspotManager()
+            with self.assertRaises(HotspotError) as caught:
+                manager.create_hotspot(
+                    "LiteWifi-Test", "TestPass123", USB_ID, "5", custom_mac="20:0D:B0:45:23:C0"
+                )
+            self.assertIn("实测为 2.4 GHz", str(caught.exception))
+            self.assertIn("关闭未完成的热点失败", str(caught.exception))
+            restore.assert_not_called()  # 热点仍在运行，不能先还原并重启物理网卡。
+            only = FakeTetheringManager.instances[0]
+            self.assertEqual(only.tethering_operational_state, TetheringOperationalState.ON)
+            self.assertTrue(manager.is_running)
+            self.assertTrue(manager.pending_cleanup)
+            self.assertIs(manager._tethering_manager, only)
+            self.assertIs(manager._mac_backup, backup)
+            self.assertEqual(manager.custom_mac, "20:0D:B0:45:23:C0")
+            self.assertIsNone(manager.actual_bssid)
+
+        with patch.object(hotspot, "_restore_driver_mac") as retry_restore:
+            manager.stop_hotspot()
+            retry_restore.assert_called_once_with(backup)
+        self.assertEqual(only.tethering_operational_state, TetheringOperationalState.OFF)
+        self.assertEqual(only.operations.count(("stop",)), 1)
+        self.assertFalse(manager.is_running)
+        self.assertFalse(manager.pending_cleanup)
+        self.assertIsNone(manager._tethering_manager)
+        self.assertIsNone(manager._mac_backup)
+        self.assertIsNone(manager.custom_mac)
+
+    def test_prepare_mac_rollback_failure_keeps_backup_and_retry_only_restores_driver(self):
+        backup = hotspot._AdapterMacBackup(USB_ID, "0015", False)
+        failure = HotspotError("已写入自定义 MAC，但重新加载热点网卡失败，且还原原驱动参数也失败")
+        failure.pending_mac_backup = backup
+        with patch.object(hotspot, "_prepare_driver_mac", side_effect=failure):
+            manager = HotspotManager()
+            with self.assertRaises(HotspotError) as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5", custom_mac="20:0D:B0:45:23:C0")
+            self.assertIs(caught.exception, failure)
+            self.assertTrue(manager.is_running)
+            self.assertTrue(manager.pending_cleanup)
+            self.assertIsNone(manager._tethering_manager)
+            self.assertIs(manager._mac_backup, backup)
+            self.assertEqual(FakeTetheringManager.created, [])
+        with patch.object(hotspot, "_restore_driver_mac") as restore:
+            manager.stop_hotspot()
+            restore.assert_called_once_with(backup)
+        self.assertFalse(manager.is_running)
+        self.assertFalse(manager.pending_cleanup)
+        self.assertIsNone(manager._mac_backup)
 
     def test_custom_mac_stop_restore_failure_retains_state_for_retry(self):
         backup = hotspot._AdapterMacBackup(USB_ID, "0015", False)
@@ -1088,12 +1213,23 @@ class DriverMacPolicyTests(unittest.TestCase):
         self.read.assert_not_called()
         self.write.assert_not_called()
 
-    def test_prepare_restart_failure_attempts_restore_and_explains(self):
+    def test_prepare_restart_failure_restores_original_and_explains(self):
         self.restart.side_effect = HotspotError("重启失败")
         with patch.object(hotspot, "_restore_driver_mac") as restore:
-            with self.assertRaisesRegex(HotspotError, "已尝试还原原驱动参数"):
+            with self.assertRaisesRegex(HotspotError, "已还原原驱动参数") as caught:
                 hotspot._prepare_driver_mac(USB_ID, "02:1A:2B:3C:4D:5E")
             restore.assert_called_once_with(self.backup)
+            self.assertFalse(hasattr(caught.exception, "pending_mac_backup"))
+
+    def test_prepare_restart_and_restore_failure_returns_unrecovered_backup(self):
+        self.restart.side_effect = HotspotError("重启失败")
+        with patch.object(hotspot, "_restore_driver_mac", side_effect=HotspotError("还原也失败")) as restore:
+            with self.assertRaisesRegex(HotspotError, "且还原原驱动参数也失败") as caught:
+                hotspot._prepare_driver_mac(USB_ID, "02:1A:2B:3C:4D:5E")
+            restore.assert_called_once_with(self.backup)
+            self.assertIs(getattr(caught.exception, "pending_mac_backup", None), self.backup)
+            self.assertIn("重启失败", str(caught.exception))
+            self.assertIn("还原也失败", str(caught.exception))
 
     def test_restore_deletes_value_when_adapter_originally_had_no_network_address(self):
         hotspot._restore_driver_mac(self.backup)
@@ -1454,6 +1590,17 @@ class HotspotActivityTests(unittest.TestCase):
 
     def test_enumeration_error_is_unknown_so_old_instance_is_not_killed(self):
         with patch.object(hotspot, "_enumerate_wifi_adapters", side_effect=RuntimeError("no access")):
+            self.assertIsNone(hotspot.hotspot_is_active())
+
+    def test_empty_enumeration_is_unknown_not_off(self):
+        self.runtime.WiFiAdapter.find_all_adapters_async = lambda: FakeOperation([])
+        self.assertIsNone(hotspot.hotspot_is_active())
+
+    def test_any_unreadable_manager_makes_state_unknown(self):
+        off = FakeTetheringManager(None, None)
+        with patch.object(FakeTetheringManager, "create_from_connection_profile", side_effect=[off, None]):
+            self.assertIsNone(hotspot.hotspot_is_active())
+        with patch.object(FakeTetheringManager, "create_from_connection_profile", return_value=None):
             self.assertIsNone(hotspot.hotspot_is_active())
 
 if __name__ == "__main__":

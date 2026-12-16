@@ -124,6 +124,42 @@ class SpeedTestDialogTests(unittest.TestCase):
         self.assertTrue(d.test_button.isEnabled())
         self.assertTrue(d.error_label.isHidden())
 
+    def test_click_after_terminal_signal_does_not_turn_reenable_into_cancel(self):
+        d = self.dialog
+        d._reset_display()
+        d._on_completed(SpeedTestResult(10.0, 20.0, 30.0))
+        self.assertTrue(d.test_button.isEnabled())
+        self.assertEqual(d.test_button.text(), "重新测速")
+        # 结果已经交付，但 QThread 的 finished 可能还在事件队列中。此时点击不能取消并留下禁用按钮。
+        d._toggle_test()
+        self.assertEqual(self.worker.cancel_calls, 0)
+        self.assertTrue(d.test_button.isEnabled())
+        self.assertEqual(d.test_button.text(), "重新测速")
+        d._on_worker_finished()
+        self.assertIsNone(d.worker)
+        self.assertFalse(d._terminal_received)
+        self.assertTrue(d.test_button.isEnabled())
+        self.assertEqual(d.test_button.text(), "重新测速")
+
+    def test_terminal_signals_clear_race_flag_on_finish_for_all_outcomes(self):
+        d = self.dialog
+        for signal_call in (
+            lambda: d._on_completed(SpeedTestResult(1.0, 2.0, 3.0)),
+            lambda: d._on_failed("测速失败：模拟错误"),
+            lambda: d._on_cancelled(),
+        ):
+            d._reset_display()
+            signal_call()
+            self.assertTrue(d._terminal_received)
+            d._toggle_test()
+            self.assertEqual(self.worker.cancel_calls, 0)
+            self.assertTrue(d.test_button.isEnabled())
+            d._on_worker_finished()
+            self.assertFalse(d._terminal_received)
+            self.assertIsNone(d.worker)
+            self.worker = DummyWorker()
+            d.worker = self.worker
+
 
 if __name__ == "__main__":
     unittest.main()

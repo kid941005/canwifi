@@ -68,6 +68,7 @@ class SpeedTestDialog(QDialog):
         self.setStyleSheet(MAIN_STYLE)
         self.worker = None
         self._close_when_finished = False
+        self._terminal_received = False
         self._last_result = None
         self._build_ui()
         self.adjustSize()
@@ -219,6 +220,7 @@ class SpeedTestDialog(QDialog):
         self.progress_bar.setValue(0)
         self.phase_label.setText("正在准备测速…")
         self._close_when_finished = False
+        self._terminal_received = False
         self.test_button.setEnabled(True)
         self.test_button.setText("停止测速")
         self._set_button_variant("stop")
@@ -227,8 +229,12 @@ class SpeedTestDialog(QDialog):
     def _toggle_test(self):
         if self.worker is None:
             self._start_test()
-        else:
-            self._request_cancel()
+            return
+        if self._terminal_received:
+            # 测速线程已发出结果/失败/取消信号，只等 finished 到达；此时按钮已恢复，
+            # 极短窗口内的点击不能反过来触发取消并把按钮留在“正在停止…”。
+            return
+        self._request_cancel()
 
     def _start_test(self):
         if self.worker is not None:
@@ -266,6 +272,7 @@ class SpeedTestDialog(QDialog):
     def _on_completed(self, result):
         if self.worker is None or self._close_when_finished:
             return
+        self._terminal_received = True
         self._last_result = result
         self.progress_bar.setValue(100)
         self._set_metrics(
@@ -283,6 +290,7 @@ class SpeedTestDialog(QDialog):
     def _on_failed(self, message):
         if self.worker is None or self._close_when_finished:
             return
+        self._terminal_received = True
         self._last_result = None
         self._set_metrics()
         self.progress_bar.setValue(0)
@@ -297,6 +305,7 @@ class SpeedTestDialog(QDialog):
     def _on_cancelled(self):
         if self.worker is None or self._close_when_finished:
             return
+        self._terminal_received = True
         self._last_result = None
         self._set_metrics()
         self.progress_bar.setValue(0)
@@ -312,6 +321,7 @@ class SpeedTestDialog(QDialog):
         if worker is None:
             return
         self.worker = None
+        self._terminal_received = False
         worker.deleteLater()
         if self._close_when_finished:
             self._close_when_finished = False
