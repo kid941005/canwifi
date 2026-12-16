@@ -163,12 +163,14 @@ class SpeedTestCoreTests(unittest.TestCase):
 
     def _run_short(self, network):
         events = []
+        # _run_short 使用真实线程，给低配或繁忙的 CI runner 留出调度余量。
+        # 各线程达到自己的数据上限后会提前结束，因此正常测试不会白等整个窗口。
         with patch.object(speedtest.http.client, "HTTPSConnection", side_effect=network.connect), \
              patch.object(speedtest, "DOWNLOAD_THREADS", 2), \
              patch.object(speedtest, "UPLOAD_THREADS", 2), \
-             patch.object(speedtest, "DOWNLOAD_DURATION", 0.08), \
-             patch.object(speedtest, "UPLOAD_DURATION", 0.06), \
-             patch.object(speedtest, "EMIT_INTERVAL", 0.005), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", 1.0), \
+             patch.object(speedtest, "UPLOAD_DURATION", 0.5), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.02), \
              patch.object(speedtest, "UPLOAD_BYTES_PER_THREAD", 1_000_000):
             result = run_speed_test(on_progress=events.append)
         return result, events
@@ -196,6 +198,44 @@ class SpeedTestCoreTests(unittest.TestCase):
         self.assertTrue(all(conn.closed for conn in network.connections))
         self.assertTrue(all(headers.get("User-Agent", "").startswith(f"canwifi/{speedtest.APP_VERSION}")
                             for _, _, headers in network.requests))
+
+    def test_slow_thread_start_does_not_consume_measurement_window(self):
+        """线程创建很慢时，仍要给每个工作线程同样的测量机会。"""
+        network = FakeCloudflare()
+        real_thread = threading.Thread
+
+        class SlowStartThread:
+            """start() 先延迟，再启动真实线程，模拟调度拥堵的 CI runner。"""
+
+            def __init__(self, *args, **kwargs):
+                self._inner = real_thread(*args, **kwargs)
+
+            def start(self):
+                time.sleep(0.25)
+                self._inner.start()
+
+            def is_alive(self):
+                return self._inner.is_alive()
+
+            def join(self, *args, **kwargs):
+                return self._inner.join(*args, **kwargs)
+
+        with patch.object(speedtest.http.client, "HTTPSConnection", side_effect=network.connect), \
+             patch.object(speedtest.threading, "Thread", SlowStartThread), \
+             patch.object(speedtest, "DOWNLOAD_THREADS", 2), \
+             patch.object(speedtest, "UPLOAD_THREADS", 2), \
+             patch.object(speedtest, "DOWNLOAD_BYTES_PER_REQUEST", 131072), \
+             patch.object(speedtest, "UPLOAD_BYTES_PER_THREAD", 256000), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", 0.2), \
+             patch.object(speedtest, "UPLOAD_DURATION", 0.2), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.02):
+            result = run_speed_test()
+        self.assertGreater(result.download_mbps, 0.0)
+        self.assertGreater(result.upload_mbps, 0.0)
+        self.assertEqual(network.successful_download_responses, 2)
+        self.assertEqual(network.successful_uploads, 2)
+        leaked = [item.name for item in threading.enumerate() if item.name.startswith("canwifi-speed-")]
+        self.assertEqual(leaked, [])
 
     def test_download_partial_worker_failure_aggregates_successful_worker(self):
         network = FakeCloudflare(fail_download_slots={0})

@@ -197,14 +197,18 @@ def _download_test(cancel_event, latency_ms, on_progress):
         )
         for slot in range(DOWNLOAD_THREADS)
     ]
+    # 线程创建本身耗时不定；等全部线程已经启动后再开始计时，保证实际拥有完整测量窗口。
     started = time.perf_counter()
     started_threads = []
-    last_emit = 0.0
+    last_emit = started
     deadline = started + DOWNLOAD_DURATION
     try:
         for thread in threads:
             thread.start()
             started_threads.append(thread)
+        started = time.perf_counter()
+        last_emit = started
+        deadline = started + DOWNLOAD_DURATION
         while True:
             _check_cancel(cancel_event)
             elapsed = time.perf_counter() - started
@@ -292,14 +296,18 @@ def _upload_test(cancel_event, latency_ms, download_mbps, on_progress):
         )
         for slot in range(UPLOAD_THREADS)
     ]
+    # 与下载相同：先启动全部工作线程，再开启本次上传的测量窗口。
     started = time.perf_counter()
     started_threads = []
-    last_emit = 0.0
+    last_emit = started
     deadline = started + UPLOAD_DURATION
     try:
         for thread in threads:
             thread.start()
             started_threads.append(thread)
+        started = time.perf_counter()
+        last_emit = started
+        deadline = started + UPLOAD_DURATION
         while True:
             _check_cancel(cancel_event)
             elapsed = time.perf_counter() - started
