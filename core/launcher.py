@@ -31,6 +31,14 @@ LEGACY_EXE_NAMES = frozenset(name.casefold() for name in (
     # 未发布的本地 1.7.1 中文名候选包；正式发布从 canwifi-1.7.1.exe 开始。
     "WiFi热点管理工具-1.7.1.exe",
     "canwifi-1.7.1.exe",
+    "canwifi-1.7.2.exe",
+    "canwifi-1.7.3.exe",
+    "canwifi-1.7.4.exe",
+    "canwifi-1.7.5.exe",
+    "canwifi-1.7.6.exe",
+    "canwifi-1.7.7.exe",
+    "canwifi-1.7.8.exe",
+    "canwifi-1.7.9.exe",
 ))
 
 _QUERY_ACCESS = win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ

@@ -6,6 +6,8 @@ from PyQt6.QtCore import Qt, QSettings, QTimer, QSize, QThread, pyqtSignal, QRec
 from PyQt6.QtGui import QIcon, QAction, QPainter, QColor, QPixmap, QImage, QFont, QPalette, QCursor
 import os
 import sys
+import threading
+import time
 from core.hotspot import HotspotManager, HotspotError, normalize_mac_address
 from core import autostart
 from core.secure_store import SecretStoreError, is_protected_secret, protect_secret, unprotect_secret
@@ -42,6 +44,28 @@ class HotspotWorker(QThread):
         else:
             self.succeeded.emit()
 
+class DnsProbeWorker(QThread):
+    """启动成功后只读检查热点网关的 DNS 代理，不参与启动或自动修复。"""
+
+    checked = pyqtSignal(int, bool)
+
+    def __init__(self, manager, generation):
+        super().__init__()
+        self.manager = manager
+        self.generation = generation
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
+
+    def run(self):
+        try:
+            ok = bool(self.manager.probe_gateway_dns(self._cancel_event))
+        except Exception:
+            ok = False
+        if not self._cancel_event.is_set():
+            self.checked.emit(self.generation, ok)
+
 class AutostartWorker(QThread):
     """在后台登记或移除登录任务，完成后回读 Windows 任务计划的真实状态。"""
 
@@ -69,6 +93,14 @@ def get_asset_path(relative_path):
         # 源码运行时按项目根目录定位，不依赖启动时的工作目录。
         base_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
+
+
+def _startup_trace_path():
+    """启动阶段日志只存耗时和结果；路径不可用时禁用记录，不影响启动。"""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    if not base:
+        return None
+    return os.path.join(base, "canwifi", "logs", "startup.jsonl")
 
 
 def _ssid_exceeds_utf8_limit(ssid: str) -> bool:
@@ -119,13 +151,16 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(self.icon)
         
         self.settings = QSettings('WiFiHotspot', 'Settings')
-        self.hotspot = HotspotManager()
+        self.hotspot = HotspotManager(trace_path=_startup_trace_path())
         self.is_processing = False
         self.adapters = []
         self._adapters_error = None
         self._worker = None
         self._task_action = None
         self._task_succeeded = False
+        self._dns_probe_workers = set()
+        self._dns_probe_generation = 0
+        self._dns_check_state = "idle"
         self._autostart_worker = None
         self._autostart_status = None
         self._autostart_busy = False
@@ -294,6 +329,7 @@ class MainWindow(QMainWindow):
         """后台停止热点；成功后才退出，失败则留在界面中供用户重试。"""
         self._quitting = True
         self._quit_error = None
+        self._invalidate_dns_probe()
         self.start_button.setText("正在退出…")
         self._set_status_display("busy", "正在退出", "正在关闭热点", "停止热点并还原网卡设置后会自动退出，请稍候。")
         self._update_controls()
@@ -328,6 +364,15 @@ class MainWindow(QMainWindow):
 
     def _finish_quit(self):
         # 确保托盘图标被移除
+        # 取消后最多等当前一次 UDP 接收超时结束，避免销毁仍在运行的 QThread。
+        workers = list(self._dns_probe_workers)
+        for worker in workers:
+            worker.cancel()
+        deadline = time.monotonic() + 1.5
+        for worker in workers:
+            remaining = max(0.0, deadline - time.monotonic())
+            if worker.isRunning():
+                worker.wait(max(1, int(remaining * 1000)))
         self.tray_icon.setVisible(False)
         QApplication.quit()
 
@@ -398,6 +443,8 @@ class MainWindow(QMainWindow):
             self._start_task("stop")
 
     def _start_task(self, action, ssid=None, passphrase=None, adapter_id=None, band=None, ssid_24=None, custom_mac=None):
+        # 开始新的启停操作时，旧热点上的后台 DNS 结果立即失效；不阻塞用户操作。
+        self._invalidate_dns_probe()
         self.is_processing = True
         self._task_action = action
         self._task_succeeded = False
@@ -409,8 +456,11 @@ class MainWindow(QMainWindow):
             self._stopping_custom_mac = bool(getattr(self.hotspot, "_mac_backup", None))
         if action == "start":
             self.start_button.setText("正在启动热点…")
-            if band == "auto":
-                subtitle = "优先在 5 GHz 启动并实测；如果失败，会自动清理并回退到 2.4 GHz，请稍候。"
+            selected_for_start = self._selected_adapter()
+            if selected_for_start is not None and getattr(selected_for_start, "legacy_only", False):
+                subtitle = "正在准备 Windows 旧式 2.4 GHz 热点：电脑 Wi-Fi 会短暂断开，随后恢复上行并启用共享，请稍候。"
+            elif band == "auto":
+                subtitle = "优先在 5 GHz 启动并实测；驱动未真正切换时会重载所选网卡并重试一次，仍失败才回退到 2.4 GHz，请稍候。"
             else:
                 subtitle = "正在设置所选频段和网卡，完成后即可共享网络。"
             self._set_status_display("busy", "正在启动", "正在准备热点", subtitle)
@@ -446,19 +496,24 @@ class MainWindow(QMainWindow):
             if self.hotspot.driver_mode_changed:
                 message += "\n已按频段调整驱动并重新加载热点网卡"
                 message += "，随后独立扫描确认了实际频段。" if getattr(self.hotspot, "actual_band", None) else "。"
-            if self.hotspot.dns_repaired:
-                message += "\n已自动重置 Windows 网络共享服务，修复 DNS 解析异常。"
+            if getattr(self.hotspot, "ics_preflight_repaired", False):
+                message += "\n上次后台 DNS 检查未通过，本次启动前已重置 Windows 共享服务。DNS 代理仍将在后台检查。"
             if getattr(self.hotspot, "custom_mac", None):
                 actual_bssid = getattr(self.hotspot, "actual_bssid", None)
                 if actual_bssid:
                     message += f"\n实测热点 BSSID：{actual_bssid}"
                 else:
                     message += "\n已请求自定义热点 MAC，但未获得独立实测的 BSSID。"
+            if getattr(self.hotspot, "legacy_mode", False):
+                message += "\n此网卡使用 Windows 旧式承载网络（仅 2.4 GHz）；上行 Wi-Fi 已恢复并启用共享。"
             self.tray_icon.showMessage(
                 "WiFi热点已开启", message,
                 QSystemTrayIcon.MessageIcon.Information,
                 6500
             )
+            # 到这里热点已经可用。DNS 检查与启动彻底解耦，不阻塞按钮/窗口，
+            # 失败也只提示，不自动停热点、不重载网卡、不重置共享服务。
+            self._start_dns_probe()
         else:
             self._sync_hotspot_ui()
             self.tray_icon.showMessage(
@@ -492,6 +547,45 @@ class MainWindow(QMainWindow):
         else:
             self._update_controls()
 
+    def _invalidate_dns_probe(self):
+        """让当前及所有旧探测结果失效；线程会收到取消信号并自行收尾。"""
+        self._dns_probe_generation += 1
+        self._dns_check_state = "idle"
+        for worker in list(self._dns_probe_workers):
+            worker.cancel()
+
+    def _start_dns_probe(self):
+        self._invalidate_dns_probe()
+        if (self._quitting or not self.hotspot.is_running
+                or getattr(self.hotspot, "legacy_mode", False)):
+            return
+        generation = self._dns_probe_generation
+        worker = DnsProbeWorker(self.hotspot, generation)
+        worker.checked.connect(self._on_dns_probe_checked)
+        worker.finished.connect(lambda current=worker: self._on_dns_probe_finished(current))
+        self._dns_probe_workers.add(worker)
+        self._dns_check_state = "checking"
+        worker.start()
+        self._update_adapter_hint()
+
+    def _on_dns_probe_checked(self, generation, ok):
+        if generation != self._dns_probe_generation or not self.hotspot.is_running or self._quitting:
+            return
+        self._dns_check_state = "ok" if ok else "failed"
+        self._sync_hotspot_ui()
+        self._update_adapter_hint()
+        if not ok:
+            self.tray_icon.showMessage(
+                "热点 DNS 检查未通过",
+                "热点仍在运行，但网关 DNS 代理未返回解析结果，连接设备可能无法打开网页。请关闭热点后重试；下次启动前会尝试重置 Windows 共享服务。",
+                QSystemTrayIcon.MessageIcon.Warning,
+                7000
+            )
+
+    def _on_dns_probe_finished(self, worker):
+        self._dns_probe_workers.discard(worker)
+        worker.deleteLater()
+
     def refresh_adapters(self, silent=False):
         """重新读取 WinRT Wi-Fi 网卡，并尽量保留当前选择。"""
         previous = self.adapter_combo.currentData() if hasattr(self, "adapter_combo") else None
@@ -522,6 +616,8 @@ class MainWindow(QMainWindow):
                 self.adapter_combo.addItem(text, adapter.id)
                 index = self.adapter_combo.count() - 1
                 tooltip = f"{adapter.display_name}\n状态: {adapter.status or '未知'}"
+                if getattr(adapter, "legacy_only", False):
+                    tooltip += "\n此驱动使用 Windows 旧式承载网络，仅支持 2.4 GHz；启动时会临时断开上行 Wi-Fi 并自动恢复共享。"
                 if adapter.is_uplink:
                     tooltip += "\n正在提供互联网，不能同时作为热点网卡"
                 self.adapter_combo.setItemData(index, tooltip, Qt.ItemDataRole.ToolTipRole)
@@ -538,6 +634,8 @@ class MainWindow(QMainWindow):
         # 枚举暂时为空（如设备重枚举）时不要清掉之前保存的选择。
         if selected is not None:
             self.settings.setValue("hotspot_adapter_id", selected.id)
+        self._sync_legacy_options()
+        self._apply_ssid_mode(self.separate_ssid_checkbox.isChecked())
         self._update_controls()
         return True
 
@@ -552,11 +650,45 @@ class MainWindow(QMainWindow):
         selected = self._selected_adapter()
         if selected is not None:
             self.settings.setValue("hotspot_adapter_id", selected.id)
+        self._sync_legacy_options()
+        self._apply_ssid_mode(self.separate_ssid_checkbox.isChecked())
         self._update_controls()
+
+    def _sync_legacy_options(self):
+        """旧式承载网络只发射 2.4 GHz；禁用 5 GHz 固定项并先改回可用的自动选项。"""
+        if not hasattr(self, "band_combo"):
+            return
+        selected = self._selected_adapter()
+        legacy = bool(selected is not None and getattr(selected, "legacy_only", False))
+        model = self.band_combo.model()
+        index5 = self.band_combo.findData("5")
+        if model is not None and index5 >= 0:
+            item = model.item(index5)
+            if item is not None:
+                item.setEnabled(not legacy)
+        if legacy and self.band_combo.currentData() == "5":
+            auto_index = self.band_combo.findData("auto")
+            if auto_index >= 0:
+                self.band_combo.blockSignals(True)
+                self.band_combo.setCurrentIndex(auto_index)
+                self.band_combo.blockSignals(False)
+                if not self.is_processing and not self.hotspot.is_running:
+                    self.settings.setValue("hotspot_band", "auto")
+        if legacy:
+            self.band_combo.setToolTip("所选网卡使用 Windows 旧式承载网络，只支持 2.4 GHz；选择“5 GHz 优先”或“仅 2.4 GHz”都会直接创建 2.4 GHz 热点。")
+        else:
+            self.band_combo.setToolTip(
+                "“5 GHz 优先”先在 5 GHz 完整启动并实测；若驱动、启动、DNS 或实际频段校验失败，会清理这次尝试，"
+                "再自动改用 2.4 GHz 重新启动。\n仅 5 GHz / 仅 2.4 GHz 不会回退。切换固定频段会调整热点网卡的驱动频段模式"
+                "并重载网卡（通常需要十几到二十余秒）。这是单频工作模式，不会同时发射两个频段。"
+            )
 
     def on_band_changed(self, _index):
         if self.is_processing or self.hotspot.is_running:
             return
+        selected = self._selected_adapter()
+        if selected is not None and getattr(selected, "legacy_only", False) and self.band_combo.currentData() == "5":
+            self._sync_legacy_options()
         self.settings.setValue("hotspot_band", self.band_combo.currentData() or "auto")
 
     def on_separate_ssid_toggled(self, checked):
@@ -568,9 +700,20 @@ class MainWindow(QMainWindow):
 
     def _apply_ssid_mode(self, separate):
         separate = bool(separate)
-        self.ssid_label.setText("5 GHz 热点名称" if separate else "热点名称")
-        self.ssid_input.setPlaceholderText("输入 5 GHz 热点名称" if separate else "输入热点名称")
-        self.ssid_input.setToolTip("自动回退到 2.4 GHz 时会改用下方的 2.4 GHz 名称。" if separate else "")
+        selected = self._selected_adapter()
+        legacy = bool(selected is not None and getattr(selected, "legacy_only", False))
+        if separate and legacy:
+            self.ssid_label.setText("5 GHz 热点名称（旧式网卡不使用）")
+            self.ssid_input.setPlaceholderText("旧式 2.4 GHz 热点使用下方名称")
+            self.ssid_input.setToolTip("所选网卡只有旧式 2.4 GHz 承载网络，实际广播下方填写的 2.4 GHz 名称。")
+        elif separate:
+            self.ssid_label.setText("5 GHz 热点名称")
+            self.ssid_input.setPlaceholderText("输入 5 GHz 热点名称")
+            self.ssid_input.setToolTip("自动回退到 2.4 GHz 时会改用下方的 2.4 GHz 名称。")
+        else:
+            self.ssid_label.setText("热点名称")
+            self.ssid_input.setPlaceholderText("输入热点名称")
+            self.ssid_input.setToolTip("所选网卡使用旧式承载网络时，会使用此名称发射 2.4 GHz 热点。" if legacy else "")
         self.ssid_24_section.setVisible(separate)
         # 独立的 2.4 GHz 名称多一行；不使用可滚动表单，窗口随内容增高。
         self._apply_window_height()
@@ -738,7 +881,8 @@ class MainWindow(QMainWindow):
                 self.start_button.setText("重试关闭热点")
             else:
                 self.start_button.setText("关闭热点" if running else "开启热点")
-        can_start = not busy and (running or (selected is not None and not selected.is_uplink))
+        legacy_mac_conflict = bool(selected is not None and getattr(selected, "legacy_only", False) and self.custom_mac_checkbox.isChecked())
+        can_start = not busy and (running or (selected is not None and not selected.is_uplink and not legacy_mac_conflict))
         self.start_button.setEnabled(can_start)
         if hasattr(self, "toggle_action"):
             # 托盘菜单与主按钮共用完全相同的可用性判定。
@@ -751,7 +895,10 @@ class MainWindow(QMainWindow):
             return
         if self.is_processing:
             if self._task_action == "start":
-                if (self.band_combo.currentData() or "auto") == "auto":
+                selected_for_legacy = self._selected_adapter()
+                if selected_for_legacy is not None and getattr(selected_for_legacy, "legacy_only", False):
+                    text = "正在准备 Windows 旧式 2.4 GHz 热点：电脑 Wi-Fi 会短暂断开，随后自动恢复上行并启用共享，请稍候…"
+                elif (self.band_combo.currentData() or "auto") == "auto":
                     text = "正在设置网卡并优先尝试 5 GHz；失败会自动清理并回退到 2.4 GHz，请稍候…"
                 else:
                     text = "正在按所选频段设置并重新加载热点网卡驱动，随后会独立扫描实测频段；请稍候…"
@@ -775,14 +922,26 @@ class MainWindow(QMainWindow):
                 reason = (getattr(self.hotspot, "fallback_reason", "") or "").strip()
                 tooltip = f"5 GHz 尝试失败的原因：\n{reason}" if reason else "已从 5 GHz 自动回退到 2.4 GHz。"
                 tone = "warning"
+            elif getattr(self.hotspot, "legacy_mode", False):
+                hint = "此网卡使用 Windows 旧式承载网络（仅 2.4 GHz）。" + state + "，上行 Wi-Fi 已恢复并共享互联网。"
+                tooltip = "旧式承载网络会先临时停用其他 Wi-Fi 网卡，启动虚拟承载网卡后恢复原 Wi-Fi 并启用 Internet 连接共享。"
+                tone = "running"
             else:
                 hint = state + (f"（{band_text}）" if band_text else "") + "，共享当前网络。"
                 tooltip = ""
                 tone = "running"
             if self.hotspot.driver_mode_changed and getattr(self.hotspot, "actual_band", None):
                 hint += " 已重载网卡驱动并确认频段。"
-            if self.hotspot.dns_repaired:
-                hint += " 已重置共享服务并修复 DNS。"
+            if not getattr(self.hotspot, "legacy_mode", False):
+                if self._dns_check_state == "checking":
+                    hint += " 正在后台检查热点 DNS 代理…"
+                elif self._dns_check_state == "ok":
+                    hint += " DNS 代理检查通过。"
+                elif self._dns_check_state == "failed":
+                    hint += " DNS 代理检查未通过：热点已开启，但网关未能返回解析结果，连接设备可能无法打开网页。请关闭热点后重试；下次启动前会尝试重置 Windows 共享服务。"
+                    tone = "warning"
+                    note = "启动已完成；后台只读检查在 10 秒窗口内未得到网关 DNS 的解析结果。热点没有自动关闭，也没有改动网卡或共享服务。"
+                    tooltip = (tooltip + "\n" + note) if tooltip else note
             custom_mac = getattr(self.hotspot, "custom_mac", None)
             if custom_mac:
                 actual_bssid = getattr(self.hotspot, "actual_bssid", None)
@@ -803,6 +962,17 @@ class MainWindow(QMainWindow):
                 f"{selected.display_name} 正在用于上网，不能同时发射热点。请选择另一张 Wi-Fi 网卡；如果只有这一张，请改用有线网络上网。",
                 "warning",
             )
+        elif getattr(selected, "legacy_only", False):
+            if self.custom_mac_checkbox.isChecked():
+                self._set_adapter_hint(
+                    "此网卡使用 Windows 旧式承载网络（仅 2.4 GHz），暂不支持自定义热点 MAC。请取消勾选“自定义热点 MAC”后再开启热点。",
+                    "warning",
+                )
+            else:
+                self._set_adapter_hint(
+                    f"将使用 {selected.display_name} 通过 Windows 旧式承载网络发射 2.4 GHz 热点；启动时会短暂断开电脑 Wi-Fi，随后恢复并共享当前互联网连接。",
+                    "muted",
+                )
         else:
             self._set_adapter_hint(f"将使用 {selected.display_name} 发射热点，并共享电脑当前的互联网连接。", "muted")
 
@@ -825,6 +995,8 @@ class MainWindow(QMainWindow):
         requested = self.hotspot.band
         actual = labels.get(getattr(self.hotspot, "actual_band", None), "")
         effective = getattr(self.hotspot, "effective_band", None)
+        if getattr(self.hotspot, "legacy_mode", False):
+            return "2.4 GHz（旧式承载网络）" + ("，已独立扫描实测确认" if actual == "2.4" else "")
         if requested == "auto":
             if actual:
                 return f"{actual}，已独立扫描实测确认"
@@ -849,12 +1021,20 @@ class MainWindow(QMainWindow):
             self.toggle_action.setIcon(self.svg_to_icon(self.power_off_svg))
             if self._close_retry_needed:
                 self._set_status_display("error", "关闭未完成", "热点尚未完全关闭", "驱动或 MAC 设置可能尚未恢复；请根据刚才的提示处理后重试。")
+            elif self._dns_check_state == "failed":
+                self._set_status_display(
+                    "warning", "DNS 异常", "热点已开启，DNS 检查未通过",
+                    "热点仍在运行；网关 DNS 代理未返回解析结果，连接设备可能无法打开网页。请关闭热点后重试；下次启动前会尝试重置 Windows 共享服务。",
+                )
             elif getattr(self.hotspot, "fallback_from", None):
                 actual = {"5": "5 GHz", "2.4": "2.4 GHz"}.get(getattr(self.hotspot, "actual_band", None), "2.4 GHz")
                 subtitle = "5 GHz 启动未成功，已自动回退；热点正在运行，可最小化到系统托盘。"
                 if getattr(self.hotspot, "custom_mac", None) and getattr(self.hotspot, "actual_bssid", None):
                     subtitle = f"5 GHz 未成功，已回退；实测 BSSID：{self.hotspot.actual_bssid}。"
                 self._set_status_display("warning", "已回退", f"已在 {actual} 上共享", subtitle)
+            elif getattr(self.hotspot, "legacy_mode", False):
+                subtitle = "旧式承载网络已开启；上行 Wi-Fi 已恢复并共享互联网，可最小化到系统托盘。"
+                self._set_status_display("running", "运行中", "已在 2.4 GHz 上共享", subtitle)
             else:
                 subtitle = "热点已开启；可最小化到系统托盘，网络会继续共享。"
                 if getattr(self.hotspot, "custom_mac", None) and getattr(self.hotspot, "actual_bssid", None):
@@ -1034,7 +1214,7 @@ class MainWindow(QMainWindow):
         self.band_combo.addItem("仅 5 GHz（不回退）", "5")
         self.band_combo.addItem("仅 2.4 GHz（不回退）", "2.4")
         self.band_combo.setToolTip(
-            "“5 GHz 优先”先在 5 GHz 完整启动并实测；若驱动、启动、DNS 或实际频段校验失败，会清理这次尝试，"
+            "“5 GHz 优先”先在 5 GHz 完整启动并实测；若驱动、启动或实际频段校验失败，会清理这次尝试，"
             "再自动改用 2.4 GHz 重新启动。\n仅 5 GHz / 仅 2.4 GHz 不会回退。切换固定频段会调整热点网卡的驱动频段模式"
             "并重载网卡（通常需要十几到二十余秒）。这是单频工作模式，不会同时发射两个频段。"
         )

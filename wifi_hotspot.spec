@@ -10,6 +10,8 @@ a = Analysis(
         ('assets/icon.ico', 'assets'),
         ('assets/chevron_down.png', 'assets'),
         ('assets/check.png', 'assets'),
+        # 只读原生网卡快照助手；Python 负责校验与回退，见 core/netprobe.py。
+        ('native/bin/canwifi-netprobe.exe', 'native'),
     ],
     hiddenimports=['PyQt6.QtCore', 'PyQt6.QtGui', 'PyQt6.QtWidgets'],
     hookspath=[],

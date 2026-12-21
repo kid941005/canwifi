@@ -59,6 +59,40 @@ class DummyQuitWorker(QObject):
         self.deleted = True
 
 
+class DummyDnsWorker(QObject):
+    """可手动发出 DNS 结果的线程替身；不启动真实后台线程。"""
+
+    checked = pyqtSignal(int, bool)
+    finished = pyqtSignal()
+
+    def __init__(self, manager, generation):
+        super().__init__()
+        self.manager = manager
+        self.generation = generation
+        self.started = False
+        self.cancelled = 0
+        self.deleted = False
+        self.running = True
+        self.waited = []
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled += 1
+
+    def isRunning(self):
+        return self.running
+
+    def wait(self, timeout=0):
+        self.waited.append(timeout)
+        self.running = False
+        return True
+
+    def deleteLater(self):
+        self.deleted = True
+
+
 class MainWindowUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -146,7 +180,7 @@ class MainWindowUiTests(unittest.TestCase):
         w.hotspot.band = "5"
         w.hotspot.actual_band = "5"
         w.hotspot.driver_mode_changed = True
-        w.hotspot.dns_repaired = True
+        w._dns_check_state = "checking"
         w._sync_hotspot_ui()
         w._update_controls()
         self.app.processEvents()
@@ -163,12 +197,31 @@ class MainWindowUiTests(unittest.TestCase):
         self.assertFalse(w.input_container.isEnabled())
         hint = w.adapter_hint_label
         self.assertEqual(hint.property("tone"), "running")
-        for text in ("已独立扫描实测确认", "已重载网卡驱动并确认频段", "已重置共享服务并修复 DNS"):
+        for text in ("已独立扫描实测确认", "已重载网卡驱动并确认频段", "正在后台检查热点 DNS 代理…"):
             self.assertIn(text, hint.text())
+        # 后台检查通过只更新提示；失败进入警告态，但热点保持运行、不自动修复。
+        w._dns_check_state = "ok"
+        w._update_adapter_hint()
+        self.assertEqual(hint.property("tone"), "running")
+        self.assertIn("DNS 代理检查通过。", hint.text())
+        w._dns_check_state = "failed"
+        w._sync_hotspot_ui()
+        w._update_adapter_hint()
+        self.assertEqual(w.status_label.text(), "DNS 异常")
+        self.assertEqual(w.status_label.property("state"), "warning")
+        self.assertEqual(w.hero_title_label.text(), "热点已开启，DNS 检查未通过")
+        self.assertEqual(w.signal_artwork._tone, "warning")
+        self.assertEqual(hint.property("tone"), "warning")
+        self.assertIn("DNS 代理检查未通过", hint.text())
+        self.assertIn("热点已开启，但网关未能返回解析结果", hint.text())
+        self.assertIn("热点没有自动关闭", hint.toolTip())
+        self.assertEqual(w.start_button.text(), "关闭热点")
+        self.assertTrue(w.start_button.isEnabled())
+        self.assertEqual(w.start_button.property("variant"), "danger")
         # 切回停止/失败态时，必须恢复暖金主操作而不是保留红色关闭样式。
         w.hotspot.is_running = False
         w.hotspot.driver_mode_changed = False
-        w.hotspot.dns_repaired = False
+        w._dns_check_state = "idle"
         w._sync_hotspot_ui(failed=True)
         w._update_controls()
         self.app.processEvents()
@@ -513,15 +566,19 @@ class MainWindowUiTests(unittest.TestCase):
         w.hotspot.custom_mac = "02:1A:2B:3C:4D:5E"
         w.hotspot.actual_bssid = "02:1A:2B:3C:4D:60"
         w._task_action = "start"
-        with patch.object(w.tray_icon, "showMessage") as toast:
+        with patch.object(w, "_start_dns_probe") as start_dns, \
+             patch.object(w.tray_icon, "showMessage") as toast:
             w._on_task_succeeded()
         self.assertIn("实测热点 BSSID：02:1A:2B:3C:4D:60", toast.call_args.args[1])
+        start_dns.assert_called_once_with()
         w.hotspot.is_running = False
         w._task_action = "stop"
         w._stopping_custom_mac = True
-        with patch.object(w.tray_icon, "showMessage") as toast:
+        with patch.object(w, "_start_dns_probe") as start_dns, \
+             patch.object(w.tray_icon, "showMessage") as toast:
             w._on_task_succeeded()
         self.assertIn("热点网卡 MAC 设置已还原", toast.call_args.args[1])
+        start_dns.assert_not_called()
         self.assertFalse(w._close_retry_needed)
 
 
@@ -833,6 +890,124 @@ class MainWindowUiTests(unittest.TestCase):
         self.assertEqual(self.app.focusWidget(), w.ssid_input)
         self.assertIn("#primaryButton:focus", MAIN_STYLE)
         self.assertIn("#autostartCheckBox::indicator:focus", MAIN_STYLE)
+
+    def _start_dummy_dns_probe(self, w):
+        workers = []
+
+        def factory(manager, generation):
+            worker = DummyDnsWorker(manager, generation)
+            workers.append(worker)
+            return worker
+
+        with patch("gui.main_window.DnsProbeWorker", side_effect=factory):
+            w._start_dns_probe()
+        return workers
+
+    def test_background_dns_check_updates_hint_and_cleans_up_worker(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w._sync_hotspot_ui()
+        worker = self._start_dummy_dns_probe(w)[0]
+        self.assertTrue(worker.started)
+        self.assertEqual(worker.generation, w._dns_probe_generation)
+        self.assertEqual(w._dns_check_state, "checking")
+        self.assertIn(worker, w._dns_probe_workers)
+        self.assertIn("正在后台检查热点 DNS 代理…", w.adapter_hint_label.text())
+        with patch.object(w.tray_icon, "showMessage") as toast:
+            worker.checked.emit(worker.generation, True)
+        self.assertEqual(w._dns_check_state, "ok")
+        self.assertEqual(w.status_label.text(), "运行中")
+        self.assertIn("DNS 代理检查通过。", w.adapter_hint_label.text())
+        self.assertEqual(w.adapter_hint_label.property("tone"), "running")
+        toast.assert_not_called()
+        worker.finished.emit()
+        self.assertNotIn(worker, w._dns_probe_workers)
+        self.assertTrue(worker.deleted)
+
+    def test_failed_background_dns_check_warns_without_stopping_hotspot(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w._sync_hotspot_ui()
+        worker = self._start_dummy_dns_probe(w)[0]
+        with patch.object(w.hotspot, "stop_hotspot") as stop, \
+             patch.object(w.tray_icon, "showMessage") as toast:
+            worker.checked.emit(worker.generation, False)
+        self.assertTrue(w.hotspot.is_running)
+        self.assertEqual(w._dns_check_state, "failed")
+        self.assertEqual(w.status_label.text(), "DNS 异常")
+        self.assertEqual(w.status_label.property("state"), "warning")
+        self.assertEqual(w.hero_title_label.text(), "热点已开启，DNS 检查未通过")
+        self.assertEqual(w.adapter_hint_label.property("tone"), "warning")
+        self.assertIn("热点已开启，但网关未能返回解析结果", w.adapter_hint_label.text())
+        self.assertIn("热点没有自动关闭", w.adapter_hint_label.toolTip())
+        self.assertEqual(w.start_button.text(), "关闭热点")
+        self.assertTrue(w.start_button.isEnabled())
+        self.assertEqual(w.start_button.property("variant"), "danger")
+        stop.assert_not_called()
+        toast.assert_called_once()
+        self.assertEqual(toast.call_args.args[0], "热点 DNS 检查未通过")
+        self.assertIn("热点仍在运行", toast.call_args.args[1])
+        self.assertIn("请关闭热点后重试", toast.call_args.args[1])
+
+    def test_restarting_dns_probe_cancels_and_ignores_old_generation(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w._sync_hotspot_ui()
+        first = self._start_dummy_dns_probe(w)[0]
+        second = self._start_dummy_dns_probe(w)[0]
+        self.assertIsNot(first, second)
+        self.assertEqual(first.cancelled, 1)
+        self.assertGreater(second.generation, first.generation)
+        self.assertEqual(w._dns_check_state, "checking")
+        with patch.object(w.tray_icon, "showMessage") as toast:
+            first.checked.emit(first.generation, False)
+            self.assertEqual(w._dns_check_state, "checking")
+            self.assertEqual(w.status_label.text(), "运行中")
+            toast.assert_not_called()
+            second.checked.emit(second.generation, True)
+        self.assertEqual(w._dns_check_state, "ok")
+        self.assertIn("DNS 代理检查通过。", w.adapter_hint_label.text())
+
+    def test_finish_quit_cancels_dns_worker_and_waits_for_it(self):
+        w = self.window
+        worker = DummyDnsWorker(w.hotspot, 7)
+        w._dns_probe_workers.add(worker)
+        with patch("gui.main_window.QApplication") as app, \
+             patch.object(w.tray_icon, "setVisible") as set_visible:
+            w._finish_quit()
+        self.assertEqual(worker.cancelled, 1)
+        self.assertEqual(len(worker.waited), 1)
+        self.assertGreaterEqual(worker.waited[0], 1)
+        self.assertLessEqual(worker.waited[0], 1500)
+        app.quit.assert_called_once_with()
+        set_visible.assert_called_once_with(False)
+
+    def test_dns_worker_runs_read_only_probe_and_honors_cancellation(self):
+        from gui.main_window import DnsProbeWorker
+        manager = MagicMock()
+        manager.probe_gateway_dns.return_value = False
+        worker = DnsProbeWorker(manager, 7)
+        results = []
+        worker.checked.connect(lambda generation, ok: results.append((generation, ok)))
+        worker.run()
+        manager.probe_gateway_dns.assert_called_once()
+        self.assertIs(manager.probe_gateway_dns.call_args.args[0], worker._cancel_event)
+        self.assertFalse(worker._cancel_event.is_set())
+        self.assertEqual(results, [(7, False)])
+        manager.probe_gateway_dns.reset_mock()
+        cancelled = DnsProbeWorker(manager, 8)
+        cancelled_results = []
+        cancelled.checked.connect(lambda generation, ok: cancelled_results.append((generation, ok)))
+        cancelled.cancel()
+        cancelled.run()
+        self.assertTrue(manager.probe_gateway_dns.call_args.args[0].is_set())
+        self.assertEqual(cancelled_results, [])
+        manager.probe_gateway_dns.side_effect = RuntimeError("探测异常")
+        failing = DnsProbeWorker(manager, 9)
+        failing_results = []
+        failing.checked.connect(lambda generation, ok: failing_results.append((generation, ok)))
+        failing.run()
+        self.assertEqual(failing_results, [(9, False)])
 
 
 class SpeedTestVisualStateTests(unittest.TestCase):

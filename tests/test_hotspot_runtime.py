@@ -281,7 +281,7 @@ class QueryNetAdaptersTests(unittest.TestCase):
             patcher = patch.object(hotspot.subprocess, "run", return_value=completed)
         else:
             patcher = patch.object(hotspot.subprocess, "run", side_effect=error)
-        with patcher as run:
+        with patcher as run, patch.object(hotspot, "_query_native_net_adapters", return_value=None):
             result = hotspot._query_net_adapters()
         run.assert_called_once()
         args, kwargs = run.call_args
