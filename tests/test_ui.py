@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QSettings, QObject, QRect, pyqtSignal
 from PyQt6.QtGui import QImage
-from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox
+from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox, QSystemTrayIcon
 
 from core.autostart import AutostartStatus
 from core.hotspot import WifiAdapterInfo
@@ -130,6 +130,8 @@ class MainWindowUiTests(unittest.TestCase):
         self.addCleanup(self._close_window)
 
     def _close_window(self):
+        self.window._dns_recheck_timer.stop()
+        self.window._invalidate_dns_probe()
         self.window.tray_icon.hide()
         self.window.hide()
         self.window.deleteLater()
@@ -373,6 +375,70 @@ class MainWindowUiTests(unittest.TestCase):
         self.assertIn("5 GHz，已独立扫描实测确认", w.adapter_hint_label.text())
         self.assertEqual(w.adapter_hint_label.toolTip(), "")
 
+    def test_unverified_band_is_warning_and_never_claims_confirmed_ghz(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w.hotspot.adapter_id = "usb-test-guid"
+        w.hotspot.band = "auto"
+        w.hotspot.effective_band = "5"
+        w.hotspot.actual_band = None
+        w.hotspot.driver_mode_changed = True
+        w._dns_check_state = "idle"
+        w._sync_hotspot_ui()
+        w._update_controls()
+        self.assertEqual(w.status_label.text(), "频段未确认")
+        self.assertEqual(w.status_label.property("state"), "warning")
+        self.assertEqual(w.hero_title_label.text(), "热点已开启，实际频段未确认")
+        self.assertEqual(w.signal_artwork._tone, "warning")
+        hint = w.adapter_hint_label
+        self.assertEqual(hint.property("tone"), "warning")
+        self.assertIn("5 GHz（优先），未独立实测确认", hint.text())
+        self.assertIn("未能在扫描窗口内发现信标", hint.text())
+        self.assertNotIn("已独立扫描实测确认", hint.text())
+        self.assertNotIn("已重载网卡驱动并确认频段", hint.text())
+        self.assertIn("不等于确认错频", hint.toolTip())
+        self.assertEqual(w.start_button.text(), "关闭热点")
+        self.assertEqual(w.start_button.property("variant"), "danger")
+
+        # 回退后也不能把“请求了 2.4 GHz”写成已经扫描确认。
+        w.hotspot.effective_band = "2.4"
+        w.hotspot.fallback_from = "5"
+        w.hotspot.fallback_reason = "5 GHz 的模拟失败原因"
+        w._sync_hotspot_ui()
+        self.assertEqual(w.status_label.text(), "已回退 · 频段未确认")
+        self.assertEqual(w.hero_title_label.text(), "已请求回退到 2.4 GHz")
+        w._update_adapter_hint()
+        self.assertIn("已回退到 2.4 GHz，未独立实测确认", w.adapter_hint_label.text())
+        self.assertEqual(w.adapter_hint_label.property("tone"), "warning")
+
+        # 固定频段同样不能因 WinRT 接受了配置就声称已实测确认。
+        w.hotspot.band = "5"
+        w.hotspot.effective_band = "5"
+        w.hotspot.fallback_from = None
+        w.hotspot.fallback_reason = ""
+        w._sync_hotspot_ui()
+        self.assertEqual(w.status_label.text(), "频段未确认")
+        self.assertEqual(w.hero_title_label.text(), "热点已开启，实际频段未确认")
+        w._update_adapter_hint()
+        self.assertIn("5 GHz，未独立实测确认", w.adapter_hint_label.text())
+
+    def test_unverified_band_success_message_does_not_claim_measured_frequency(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w.hotspot.adapter_id = "usb-test-guid"
+        w.hotspot.band = "auto"
+        w.hotspot.effective_band = "5"
+        w.hotspot.actual_band = None
+        w._task_action = "start"
+        with patch.object(w, "_start_dns_probe") as start_dns, \
+             patch.object(w.tray_icon, "showMessage") as toast:
+            w._on_task_succeeded()
+        message = toast.call_args.args[1]
+        self.assertIn("热点已在 WLAN 2 — MediaTek USB Wi-Fi 上开启", message)
+        self.assertIn("未能在扫描窗口内发现该热点信标，实际频段未独立确认", message)
+        self.assertNotIn("已独立扫描实测确认", message)
+        start_dns.assert_called_once_with()
+
     def test_auto_start_explanation_and_separate_controls_disable_while_busy(self):
         w = self.window
         w.separate_ssid_checkbox.setChecked(True)
@@ -580,6 +646,19 @@ class MainWindowUiTests(unittest.TestCase):
         self.assertIn("热点网卡 MAC 设置已还原", toast.call_args.args[1])
         start_dns.assert_not_called()
         self.assertFalse(w._close_retry_needed)
+
+    def test_stop_success_after_timeout_explains_native_confirmation(self):
+        w = self.window
+        w.hotspot.is_running = False
+        w.hotspot.stop_used_fallback = True
+        w._task_action = "stop"
+        w._stopping_custom_mac = True
+        with patch.object(w.tray_icon, "showMessage") as toast:
+            w._on_task_succeeded()
+        message = toast.call_args.args[1]
+        self.assertIn("热点网卡 MAC 设置已还原", message)
+        self.assertIn("Windows 停止接口报告错误或超时，但已确认热点不再运行", message)
+        self.assertEqual(toast.call_args.args[2], QSystemTrayIcon.MessageIcon.Information)
 
 
     def test_small_screen_caps_height_to_available_area_and_scrolls(self):
@@ -809,6 +888,36 @@ class MainWindowUiTests(unittest.TestCase):
             self.assertFalse(w._quitting)
             finish.assert_called_once()
 
+    def test_quit_after_unconfirmed_start_timeout_warns_and_can_exit_directly(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w.hotspot.pending_cleanup = True
+        w.hotspot.pending_cleanup_after_start_timeout = True
+        w._close_retry_needed = True
+        with patch.object(w, "save_settings", return_value=True), \
+             patch("gui.main_window.QMessageBox.question",
+                   return_value=QMessageBox.StandardButton.Yes) as question, \
+             patch("gui.main_window.HotspotWorker") as worker_cls, \
+             patch.object(w, "_finish_quit") as finish:
+            w.quit_application()
+            finish.assert_called_once_with()
+            worker_cls.assert_not_called()
+            prompt = question.call_args.args[2]
+            self.assertIn("无法确认热点状态", prompt)
+            self.assertIn("重新插拔 USB 无线网卡或重启电脑", prompt)
+            self.assertIn("重试关闭热点", prompt)
+        # 选择“否”时留在界面，也不发起无意义的停止调用。
+        with patch.object(w, "save_settings", return_value=True), \
+             patch("gui.main_window.QMessageBox.question",
+                   return_value=QMessageBox.StandardButton.No), \
+             patch("gui.main_window.HotspotWorker") as worker_cls, \
+             patch.object(w, "_finish_quit") as finish:
+            w.quit_application()
+            finish.assert_not_called()
+            worker_cls.assert_not_called()
+        self.assertTrue(w.hotspot.is_running)
+        self.assertTrue(w._close_retry_needed)
+
     def test_quit_stop_failure_stays_open_and_offers_cleanup_retry(self):
         w = self.window
         w.hotspot.is_running = True
@@ -873,6 +982,33 @@ class MainWindowUiTests(unittest.TestCase):
         w._update_controls()
         self.assertEqual(w.start_button.text(), "重试关闭热点")
         self.assertIn("重试关闭热点", w.adapter_hint_label.text())
+    def test_start_timeout_pending_cleanup_shows_driver_reset_guidance(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w.hotspot.pending_cleanup = True
+        w.hotspot.pending_cleanup_after_start_timeout = True
+        w.hotspot.adapter_id = "usb-test-guid"
+        with patch("gui.main_window.QMessageBox.warning") as warning:
+            w._on_task_failed("启动热点超时（30 秒），请稍后重试。")
+            warning.assert_called_once()
+        self.assertTrue(w._close_retry_needed)
+        self.assertEqual(w.start_button.text(), "重试关闭热点")
+        self.assertEqual(w.toggle_action.text(), "重试关闭热点")
+        w._update_controls()
+        self.assertEqual(w.status_label.text(), "关闭未完成")
+        self.assertEqual(w.hero_title_label.text(), "热点启停未能确认")
+        hint = w.adapter_hint_label.text()
+        self.assertIn("重新插拔该网卡或重启电脑", hint)
+        self.assertIn("不会保留待清理状态", hint)
+        self.assertEqual(w.adapter_hint_label.property("tone"), "error")
+        self.assertNotIn("还原热点网卡设置", hint)
+        # 非超时来源的待清理仍保留“还原 MAC/重试关闭”的原有说明。
+        w.hotspot.pending_cleanup_after_start_timeout = False
+        w._sync_hotspot_ui()
+        w._update_controls()
+        self.assertEqual(w.hero_title_label.text(), "热点尚未完全关闭")
+        self.assertIn("还原热点网卡设置", w.adapter_hint_label.text())
+
 
     def test_controls_have_buddies_and_accessible_names_for_keyboard_users(self):
         w = self.window
@@ -919,6 +1055,7 @@ class MainWindowUiTests(unittest.TestCase):
         self.assertEqual(w.status_label.text(), "运行中")
         self.assertIn("DNS 代理检查通过。", w.adapter_hint_label.text())
         self.assertEqual(w.adapter_hint_label.property("tone"), "running")
+        self.assertFalse(w._dns_recheck_timer.isActive())
         toast.assert_not_called()
         worker.finished.emit()
         self.assertNotIn(worker, w._dns_probe_workers)
@@ -947,7 +1084,60 @@ class MainWindowUiTests(unittest.TestCase):
         toast.assert_called_once()
         self.assertEqual(toast.call_args.args[0], "热点 DNS 检查未通过")
         self.assertIn("热点仍在运行", toast.call_args.args[1])
-        self.assertIn("请关闭热点后重试", toast.call_args.args[1])
+        self.assertIn("后台会继续只读复查", toast.call_args.args[1])
+        self.assertIn("也可关闭热点后重试", toast.call_args.args[1])
+        self.assertTrue(w._dns_recheck_timer.isActive())
+        self.assertEqual(w._dns_recheck_timer.interval(), 15000)
+        self.assertTrue(w._dns_recheck_timer.isSingleShot())
+
+    def test_failed_dns_check_schedules_readonly_recheck_and_recovers(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w._sync_hotspot_ui()
+        first = self._start_dummy_dns_probe(w)[0]
+        with patch.object(w.hotspot, "stop_hotspot") as stop, \
+             patch("core.hotspot._restart_ics_service") as restart_ics, \
+             patch.object(w.tray_icon, "showMessage") as toast:
+            first.checked.emit(first.generation, False)
+            self.assertTrue(w._dns_recheck_timer.isActive())
+            second_workers = []
+
+            def factory(manager, generation):
+                worker = DummyDnsWorker(manager, generation)
+                second_workers.append(worker)
+                return worker
+
+            with patch("gui.main_window.DnsProbeWorker", side_effect=factory):
+                w._dns_recheck_timer.timeout.emit()
+            second = second_workers[0]
+            self.assertEqual(first.cancelled, 1)
+            self.assertTrue(second.started)
+            self.assertEqual(w._dns_check_state, "failed")
+            self.assertEqual(w.status_label.text(), "DNS 异常")
+            self.assertFalse(w._dns_recheck_timer.isActive())
+            self.assertIn("后台将继续只读复查", w.adapter_hint_label.text())
+            second.checked.emit(second.generation, True)
+            self.assertEqual(w._dns_check_state, "ok")
+            self.assertEqual(w.status_label.text(), "运行中")
+            self.assertIn("DNS 代理检查通过。", w.adapter_hint_label.text())
+            self.assertFalse(w._dns_recheck_timer.isActive())
+            toast.assert_called_once()
+        stop.assert_not_called()
+        restart_ics.assert_not_called()
+        self.assertTrue(w.hotspot.is_running)
+
+    def test_invalidating_dns_probe_stops_recheck_timer(self):
+        w = self.window
+        w.hotspot.is_running = True
+        w._sync_hotspot_ui()
+        worker = self._start_dummy_dns_probe(w)[0]
+        with patch.object(w.tray_icon, "showMessage"):
+            worker.checked.emit(worker.generation, False)
+        self.assertTrue(w._dns_recheck_timer.isActive())
+        w._invalidate_dns_probe()
+        self.assertFalse(w._dns_recheck_timer.isActive())
+        self.assertEqual(w._dns_check_state, "idle")
+        self.assertEqual(worker.cancelled, 1)
 
     def test_restarting_dns_probe_cancels_and_ignores_old_generation(self):
         w = self.window

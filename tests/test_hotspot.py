@@ -15,6 +15,7 @@ from unittest.mock import call, patch
 
 from core import hosted_network, hotspot
 from core.hotspot import DriverBandPolicy, HotspotError, HotspotManager, ObservedBandMismatch
+from core.netprobe import AdapterInventory
 
 
 USB_ID = "5d11f36c-dddc-4d8f-af37-3f3c8a1e35f4"
@@ -28,6 +29,14 @@ USB_PNP_ID = r"USB\VID_0E8D&PID_7612\000000000"
 INTEL_PNP_ID = r"PCI\VEN_8086&DEV_2723&SUBSYS_40808086&REV_1A\4&2dd5e221&0&00E8"
 WFD3_PNP_ID = r"{5d624f94-8850-40c3-a3fa-a4fd2080baf3}\vwifimp_wfd\6&30b02e43&0&13"
 WFD4_PNP_ID = r"{5d624f94-8850-40c3-a3fa-a4fd2080baf3}\vwifimp_wfd\6&30b02e43&0&14"
+
+def healthy_inventory(adapters):
+    """Wrap a fixture snapshot with schema-2 PnP health for every adapter."""
+    inventory = AdapterInventory(adapters)
+    inventory.health = {
+        guid: {"pnp_present": True, "pnp_problem": 0} for guid in adapters
+    }
+    return inventory
 
 
 class AsyncStatus(IntEnum):
@@ -213,6 +222,7 @@ class HotspotManagerTests(unittest.TestCase):
         self.addCleanup(self.probe_patcher.stop)
         self.addCleanup(self.restart_ics_patcher.stop)
         # 网卡驱动注册表/重启与真实无线扫描独立测试；状态机测试显式替换这些边界。
+        self.real_prepare_driver_band = hotspot._prepare_driver_band
         self.prepare_driver_patcher = patch.object(
             hotspot, "_prepare_driver_band", return_value=DriverBandPolicy()
         )
@@ -228,6 +238,8 @@ class HotspotManagerTests(unittest.TestCase):
             patch.object(hotspot, "_query_net_adapters", return_value=self.friendly),
             # 状态机测试不等待真实轮询；等待窗口由 HotspotBindingTests 用假时钟单独验证。
             patch.object(hotspot, "_HOTSPOT_BINDING_WAIT_TIMEOUT", 0.0),
+            patch.object(hotspot, "_STOP_CONFIRM_SETTLE_TIMEOUT", 0.0),
+            patch.object(hotspot, "_STOP_CONFIRM_INTERVAL", 0.0),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -482,10 +494,32 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertFalse(manager.ics_preflight_repaired)
         self.assertEqual(record["band_reload_retries"], 0)
         self.assertEqual(record["dns_probe"], "background")
+        self.assertEqual(record["band_verification"], "confirmed")
         self.assertFalse(record["driver_mode_changed"])
         self.assertFalse(record["fallback"])
         for secret in ("Trace-Secret-SSID", "TraceSecretPass987", USB_ID):
             self.assertNotIn(secret, lines[0])
+
+    def test_trace_marks_unverified_scan_without_treating_it_as_failure(self):
+        self.verify_band.return_value = None
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "startup.jsonl")
+            manager = HotspotManager(trace_path=path)
+            manager.create_hotspot("Trace-Secret-SSID", "TraceSecretPass987", USB_ID, "auto")
+            with open(path, encoding="utf-8") as stream:
+                raw = stream.read()
+        record = json.loads(raw)
+        self.assertEqual(record["outcome"], "success")
+        self.assertEqual(record["band_verification"], "unverified")
+        self.assertFalse(record["fallback"])
+        self.assertEqual(record["effective_band"], "5")
+        self.assertEqual(manager.effective_band, "5")
+        self.assertIsNone(manager.actual_band)
+        self.assertEqual(self.verify_band.call_count, 1)
+        self.assertEqual(self.prepare_driver.call_args_list, [call(USB_ID, "5")])
+        self.assertTrue(manager.is_running)
+        for secret in ("Trace-Secret-SSID", "TraceSecretPass987", USB_ID):
+            self.assertNotIn(secret, raw)
 
     def test_failed_start_trace_records_stage_and_type_without_error_text(self):
         # 固定 5 GHz 但独立扫描发现实际是 2.4 GHz，触发失败与清理。
@@ -691,17 +725,21 @@ class HotspotManagerTests(unittest.TestCase):
             manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "2.4")
         self.assertFalse(manager.is_running)
 
-    def test_fixed_band_fails_if_no_beacon_is_observed_and_stops_hotspot(self):
+    def test_fixed_band_keeps_hotspot_when_no_beacon_is_observed(self):
         self.verify_band.return_value = None
         manager = HotspotManager()
-        with self.assertRaisesRegex(HotspotError, "没有扫描到该热点，无法确认实际频段"):
-            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
 
         tethering = FakeTetheringManager.instances[0]
-        self.assertEqual(tethering.tethering_operational_state, TetheringOperationalState.OFF)
-        self.assertEqual([op[0] for op in tethering.operations], ["configure", "start", "stop"])
-        self.assertFalse(manager.is_running)
+        self.assertEqual(len(FakeTetheringManager.created), 1)
+        self.assertEqual([op[0] for op in tethering.operations], ["configure", "start"])
+        self.assertEqual(tethering.tethering_operational_state, TetheringOperationalState.ON)
+        self.assertTrue(manager.is_running)
+        self.assertEqual(manager.effective_band, "5")
         self.assertIsNone(manager.actual_band)
+        self.assertIsNone(manager.fallback_from)
+        self.assertIsNone(manager.fallback_reason)
+        self.assertEqual(self.prepare_driver.call_args_list, [call(USB_ID, "5")])
 
     def test_preferred_band_falls_back_when_5ghz_start_is_rejected(self):
         FakeTetheringManager.start_statuses = [
@@ -750,18 +788,22 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertIn("请求的频段是 5 GHz，但独立扫描实测为 2.4 GHz", manager.fallback_reason)
         self.assertTrue(manager.is_running)
 
-    def test_preferred_band_falls_back_when_5ghz_beacon_cannot_be_observed(self):
-        self.verify_band.side_effect = [None, "2.4"]
+    def test_preferred_band_keeps_5ghz_when_beacon_cannot_be_observed(self):
+        self.verify_band.return_value = None
         manager = HotspotManager()
         manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "auto")
 
-        self.assertEqual(len(FakeTetheringManager.created), 2)
+        self.assertEqual(len(FakeTetheringManager.created), 1)
         first = FakeTetheringManager.instances[0]
-        self.assertEqual(first.tethering_operational_state, TetheringOperationalState.OFF)
-        self.assertEqual(manager.effective_band, "2.4")
-        self.assertEqual(manager.actual_band, "2.4")
-        self.assertEqual(manager.fallback_from, "5")
-        self.assertIn("没有扫描到该热点，无法确认实际频段", manager.fallback_reason)
+        self.assertEqual(first.access_point.band, TetheringWiFiBand.FIVE_GIGAHERTZ)
+        self.assertEqual([op[0] for op in first.operations], ["configure", "start"])
+        self.assertEqual(first.tethering_operational_state, TetheringOperationalState.ON)
+        self.assertEqual(manager.effective_band, "5")
+        self.assertIsNone(manager.actual_band)
+        self.assertIsNone(manager.fallback_from)
+        self.assertIsNone(manager.fallback_reason)
+        self.assertEqual(self.prepare_driver.call_args_list, [call(USB_ID, "5")])
+        self.assertEqual(self.verify_band.call_args_list, [call("LiteWifi-Test", INTEL_ID)])
         self.assertTrue(manager.is_running)
 
     def test_preferred_band_reports_both_failures_without_leaving_hotspot_running(self):
@@ -954,6 +996,7 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertTrue(record["driver_mode_changed"])
         self.assertFalse(record["fallback"])
         self.assertEqual(record["effective_band"], "5")
+        self.assertEqual(record["band_verification"], "confirmed")
         for secret in ("Trace-Secret-SSID", "TraceSecretPass987", USB_ID):
             self.assertNotIn(secret, raw)
 
@@ -1080,6 +1123,88 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertEqual(len(FakeTetheringManager.created), 1)
         self.assertFalse(manager.is_running)
         self.assertIsNone(manager._tethering_manager)
+
+    def test_stop_error_is_success_only_after_two_native_snapshots_show_wfd_stopped(self):
+        manager = HotspotManager()
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID)
+        tethering = FakeTetheringManager.instances[0]
+        error_operation = FakeOperation()
+        error_operation.status = AsyncStatus.ERROR
+        error_operation.error_code = -2147023436
+        with patch.object(tethering, "stop_tethering_async", return_value=error_operation):
+            # WinRT 管理器仍误报 ON，但其 WFD 子接口已不承载热点；必须连续两次确认。
+            self.friendly[WFD4_ID]["status"] = "Disconnected"
+            with patch.object(hotspot, "_query_net_adapters", side_effect=[self.friendly, self.friendly]) as snapshots:
+                manager.stop_hotspot()
+        self.assertEqual(snapshots.call_count, 2)
+        self.assertEqual(tethering.tethering_operational_state, TetheringOperationalState.ON)
+        self.assertTrue(manager.stop_used_fallback)
+        self.assertFalse(manager.is_running)
+        self.assertIsNone(manager._tethering_manager)
+        self.assertIsNone(manager.adapter_id)
+
+    def test_stop_error_accepts_late_off_state_without_native_probe(self):
+        manager = HotspotManager()
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID)
+        tethering = FakeTetheringManager.instances[0]
+        error_operation = FakeOperation()
+        error_operation.status = AsyncStatus.ERROR
+        error_operation.error_code = -2147023436
+
+        def error_but_off():
+            tethering.tethering_operational_state = TetheringOperationalState.OFF
+            return error_operation
+
+        with patch.object(tethering, "stop_tethering_async", side_effect=error_but_off), \
+             patch.object(hotspot, "_query_net_adapters", return_value=self.friendly) as snapshots:
+            manager.stop_hotspot()
+        snapshots.assert_not_called()
+        self.assertTrue(manager.stop_used_fallback)
+        self.assertFalse(manager.is_running)
+
+    def test_stop_error_with_active_or_unverifiable_snapshot_keeps_manager_for_retry(self):
+        manager = HotspotManager()
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID)
+        tethering = FakeTetheringManager.instances[0]
+        error_operation = FakeOperation()
+        error_operation.status = AsyncStatus.ERROR
+        error_operation.error_code = -2147023436
+        missing_wfd = {key: value for key, value in self.friendly.items() if key not in (WFD3_ID, WFD4_ID)}
+        unknown_wfd = {key: dict(value) for key, value in self.friendly.items()}
+        unknown_wfd[WFD4_ID]["status"] = "Unknown"
+        cases = [
+            ("wfd-still-up", patch.object(hotspot, "_query_net_adapters", return_value=self.friendly)),
+            ("wfd-missing", patch.object(hotspot, "_query_net_adapters", return_value=missing_wfd)),
+            ("wfd-unknown", patch.object(hotspot, "_query_net_adapters", return_value=unknown_wfd)),
+            ("probe-error", patch.object(hotspot, "_query_net_adapters", side_effect=OSError("snapshot failed"))),
+        ]
+        with patch.object(tethering, "stop_tethering_async", return_value=error_operation):
+            for name, snapshot_patch in cases:
+                with self.subTest(name=name), snapshot_patch:
+                    with self.assertRaisesRegex(HotspotError, "-2147023436"):
+                        manager.stop_hotspot()
+                    self.assertTrue(manager.is_running)
+                    self.assertIs(manager._tethering_manager, tethering)
+                    self.assertFalse(manager.stop_used_fallback)
+                    self.assertEqual(tethering.tethering_operational_state, TetheringOperationalState.ON)
+
+    def test_stop_error_requires_both_snapshots_to_confirm_off(self):
+        manager = HotspotManager()
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID)
+        tethering = FakeTetheringManager.instances[0]
+        error_operation = FakeOperation()
+        error_operation.status = AsyncStatus.ERROR
+        error_operation.error_code = -2147023436
+        stopped = {key: dict(value) for key, value in self.friendly.items()}
+        stopped[WFD4_ID]["status"] = "Disconnected"
+        with patch.object(tethering, "stop_tethering_async", return_value=error_operation), \
+             patch.object(hotspot, "_query_net_adapters", side_effect=[stopped, self.friendly]) as snapshots:
+            with self.assertRaisesRegex(HotspotError, "-2147023436"):
+                manager.stop_hotspot()
+        self.assertEqual(snapshots.call_count, 2)
+        self.assertTrue(manager.is_running)
+        self.assertIs(manager._tethering_manager, tethering)
+        self.assertFalse(manager.stop_used_fallback)
 
 
     def _accept_custom_mac_start(self, backup, observation):
@@ -1227,17 +1352,19 @@ class HotspotManagerTests(unittest.TestCase):
         manager = HotspotManager()
         real_stop = hotspot._stop_tethering_manager
 
-        def flaky_stop(runtime, tethering, what):
+        def flaky_stop(runtime, tethering, what, adapter_guid=None):
             if what == "清理未完成的热点":
                 raise HotspotError("模拟清理失败")
             return real_stop(runtime, tethering, what)
 
-        # _verify_actual_band 在本测试夹具中返回 None：5 GHz 已启动但无法确认频段，
-        # 应用必须尝试清理。清理也失败时不能继续 2.4 GHz，否则会丢失待清理对象。
-        with patch.object(hotspot, "_stop_tethering_manager", side_effect=flaky_stop):
+        # 5 GHz 启动后绑定核验失败，应用必须尝试清理。清理也失败时不能继续
+        # 2.4 GHz，否则会丢失待清理对象。（扫描无结论不再算启动失败。）
+        with patch.object(hotspot, "_wait_for_active_hotspot_binding",
+                          side_effect=HotspotError("模拟绑定校验失败")), \
+             patch.object(hotspot, "_stop_tethering_manager", side_effect=flaky_stop):
             with self.assertRaises(HotspotError) as caught:
                 manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "auto")
-        self.assertIn("无法确认实际频段", str(caught.exception))
+        self.assertIn("模拟绑定校验失败", str(caught.exception))
         self.assertIn("关闭未完成的热点失败", str(caught.exception))
         self.assertIn("模拟清理失败", str(caught.exception))
         self.assertEqual(len(FakeTetheringManager.created), 1)
@@ -1262,12 +1389,97 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertIsNone(manager._tethering_manager)
         self.assertIsNone(manager.adapter_id)
 
+    def test_start_timeout_cleanup_error_keeps_manager_and_explains_driver_reset(self):
+        manager = HotspotManager()
+        hanging = FakeOperation()
+        hanging.status = AsyncStatus.STARTED
+
+        def start_hangs(self_manager):
+            self_manager.operations.append(("start",))
+            # 真实驱动卡住时管理器状态仍报告 ON，停止接口随后也无响应。
+            self_manager.tethering_operational_state = TetheringOperationalState.ON
+            return hanging
+
+        FakeTetheringManager.next_stop_status = TetheringOperationStatus.WI_FI_DEVICE_OFF
+        with patch.object(hotspot, "_START_TIMEOUT", 0.0), \
+             patch.object(FakeTetheringManager, "start_tethering_async", start_hangs):
+            with self.assertRaises(HotspotError) as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        message = str(caught.exception)
+        self.assertTrue(hanging.canceled)
+        self.assertIn("启动热点超时（0 秒）", message)
+        self.assertIn("关闭未完成的热点失败", message)
+        self.assertIn("重新插拔该 USB 无线网卡或重启电脑", message)
+        self.assertIn("待清理状态不会保留", message)
+        only = FakeTetheringManager.instances[0]
+        self.assertEqual(only.tethering_operational_state, TetheringOperationalState.ON)
+        self.assertTrue(manager.is_running)
+        self.assertTrue(manager.pending_cleanup)
+        self.assertTrue(manager.pending_cleanup_after_start_timeout)
+        self.assertIs(manager._tethering_manager, only)
+        self.assertEqual(manager.adapter_id, USB_ID)
+        with self.assertRaisesRegex(HotspotError, "热点已经在运行"):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        # 用户在驱动恢复后重试关闭：成功清理并清除超时待清理标记。
+        FakeTetheringManager.next_stop_status = TetheringOperationStatus.SUCCESS
+        manager.stop_hotspot()
+        self.assertEqual(only.tethering_operational_state, TetheringOperationalState.OFF)
+        self.assertFalse(manager.is_running)
+        self.assertFalse(manager.pending_cleanup)
+        self.assertFalse(manager.pending_cleanup_after_start_timeout)
+        self.assertIsNone(manager._tethering_manager)
+
+    def test_start_timeout_stop_error_with_native_snapshot_off_clears_state_with_hint(self):
+        manager = HotspotManager()
+        hanging = FakeOperation()
+        hanging.status = AsyncStatus.STARTED
+
+        def start_hangs(self_manager):
+            self_manager.operations.append(("start",))
+            self_manager.tethering_operational_state = TetheringOperationalState.ON
+            return hanging
+
+        error_operation = FakeOperation()
+        error_operation.status = AsyncStatus.ERROR
+        error_operation.error_code = -2147023436
+        # 停止接口报超时，但所选网卡的残留 WFD 子接口均已不活动：清理可确认成功。
+        self.friendly[WFD4_ID]["status"] = "Disconnected"
+        created = []
+
+        def make_manager(profile, adapter):
+            instance = FakeTetheringManager(profile, adapter)
+            created.append(instance)
+            instance.stop_tethering_async = lambda: (instance.operations.append(("stop",)) or error_operation)
+            return instance
+
+        with patch.object(hotspot, "_START_TIMEOUT", 0.0), \
+             patch.object(FakeTetheringManager, "start_tethering_async", start_hangs), \
+             patch.object(FakeTetheringManager, "create_from_connection_profile", side_effect=make_manager), \
+             patch.object(hotspot, "_query_net_adapters", side_effect=lambda: self.friendly) as snapshots:
+            with self.assertRaises(hotspot.TetheringStartTimeout) as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        message = str(caught.exception)
+        self.assertIn("启动热点超时（0 秒）", message)
+        self.assertIn("驱动没有响应或被 Windows 重置", message)
+        self.assertIn("重新插拔 USB 无线网卡或重启电脑", message)
+        self.assertNotIn("关闭未完成的热点失败", message)
+        # 一次是启动前的旧式适配器探测，另外两次是停止接口报错后的连续原生快照。
+        self.assertEqual(snapshots.call_count, 3)
+        self.assertEqual(
+            created[0].operations,
+            [("configure", "LiteWifi-Test", "TestPass123"), ("start",), ("stop",)],
+        )
+        self.assertFalse(manager.is_running)
+        self.assertFalse(manager.pending_cleanup)
+        self.assertFalse(manager.pending_cleanup_after_start_timeout)
+        self.assertIsNone(manager._tethering_manager)
+
     def test_cleanup_failure_with_custom_mac_keeps_backup_until_retry_stops_and_restores(self):
         backup = hotspot._AdapterMacBackup(USB_ID, "0015", False)
         observation = SimpleNamespace(band="2.4", bssid="20:0D:B0:45:23:C3")
         p_prepare, p_confirm, p_observe = self._accept_custom_mac_start(backup, observation)
 
-        def flaky_stop(runtime, tethering, what):
+        def flaky_stop(runtime, tethering, what, adapter_guid=None):
             if what == "清理未完成的热点":
                 raise HotspotError("模拟驱动忙，暂不能停止")
             if tethering.tethering_operational_state != runtime.TetheringOperationalState.OFF:
@@ -1570,6 +1782,233 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertFalse(hotspot._adapter_has_wifi_direct_child(INTEL_ID, {USB_ID: self.friendly[USB_ID]}))
         self.assertFalse(hotspot._adapter_has_wifi_direct_child(USB_ID, {USB_ID: self.friendly[USB_ID], "other": self.friendly[INTEL_WFD_ID]}))
 
+    def test_lifecycle_transitions_are_explicit_and_reject_invalid_edges(self):
+        manager = HotspotManager()
+        self.assertEqual(manager.lifecycle.state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertFalse(manager.lifecycle.active)
+        with self.assertRaisesRegex(RuntimeError, "stopped -> running"):
+            manager._transition(hotspot.HotspotLifecycleState.RUNNING)
+        manager._transition(hotspot.HotspotLifecycleState.STARTING)
+        self.assertFalse(manager.is_running)
+        manager._transition(hotspot.HotspotLifecycleState.RUNNING)
+        with self.assertRaisesRegex(RuntimeError, "running -> starting"):
+            manager._transition(hotspot.HotspotLifecycleState.STARTING)
+        manager._transition(hotspot.HotspotLifecycleState.STOPPING)
+        manager._transition(hotspot.HotspotLifecycleState.CLEANUP_PENDING, after_start_timeout=True)
+        self.assertTrue(manager.lifecycle.cleanup_pending)
+        self.assertTrue(manager.lifecycle.cleanup_after_start_timeout)
+        manager._transition(hotspot.HotspotLifecycleState.STOPPING)
+        manager._transition(hotspot.HotspotLifecycleState.STOPPED)
+        self.assertFalse(manager.lifecycle.active)
+        self.assertFalse(manager.lifecycle.cleanup_after_start_timeout)
+
+    def test_create_failure_without_cleanup_need_returns_to_stopped(self):
+        self.prepare_driver.side_effect = HotspotError("注入驱动准备失败")
+        manager = HotspotManager()
+        with self.assertRaisesRegex(HotspotError, "注入驱动准备失败"):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertEqual(manager.lifecycle.state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertFalse(manager.is_running)
+        self.assertFalse(manager.pending_cleanup)
+        self.assertEqual(FakeTetheringManager.created, [])
+
+    def test_stop_failure_enters_cleanup_pending_and_retry_returns_stopped(self):
+        self.verify_band.return_value = "5"
+        manager = HotspotManager()
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertEqual(manager.lifecycle.state, hotspot.HotspotLifecycleState.RUNNING)
+        with patch.object(hotspot, "_stop_tethering_manager", side_effect=HotspotError("注入停止失败")):
+            with self.assertRaisesRegex(HotspotError, "注入停止失败"):
+                manager.stop_hotspot()
+        self.assertEqual(manager.lifecycle.state, hotspot.HotspotLifecycleState.CLEANUP_PENDING)
+        self.assertTrue(manager.is_running)
+        self.assertTrue(manager.pending_cleanup)
+        self.assertFalse(manager.pending_cleanup_after_start_timeout)
+        self.assertIsNotNone(manager._tethering_manager)
+        with patch.object(hotspot, "_stop_tethering_manager", return_value=False):
+            manager.stop_hotspot()
+        self.assertEqual(manager.lifecycle.state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertFalse(manager.is_running)
+        self.assertFalse(manager.pending_cleanup)
+        self.assertIsNone(manager._tethering_manager)
+
+    def test_startup_trace_records_health_gate_reason_budget_and_state_without_secrets(self):
+        friendly = {guid: dict(info) for guid, info in self.friendly.items()}
+        friendly[USB_ID]["mac_address"] = "00-00-00-00-00-00"
+        entry = hotspot._ChannelModeEntry("0015", 1, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "startup.jsonl")
+            manager = HotspotManager(trace_path=path)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(hotspot, "_prepare_driver_band", self.real_prepare_driver_band))
+                stack.enter_context(patch.object(hotspot, "_query_net_adapters", return_value=healthy_inventory(friendly)))
+                stack.enter_context(patch.object(hotspot, "_find_channel_mode_entry", return_value=entry))
+                stack.enter_context(patch.object(hotspot, "_write_channel_mode"))
+                stack.enter_context(patch.object(hotspot, "_restart_net_adapter"))
+                with self.assertRaises(hotspot.DriverHealthBlocked):
+                    manager.create_hotspot("Trace-Secret-SSID", "TraceSecretPass987", USB_ID, "5")
+            with open(path, encoding="utf-8") as stream:
+                raw = stream.read()
+        record = json.loads(raw)
+        self.assertEqual(record["outcome"], "failed")
+        self.assertEqual(record["error_type"], "DriverHealthBlocked")
+        self.assertEqual(record["driver_repair_used"], 0)
+        self.assertEqual(record["driver_repair_actions"], [])
+        self.assertEqual(record["driver_health_reasons"], ["mac_zero"])
+        self.assertEqual(record["lifecycle_state"], "stopped")
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        for secret in ("Trace-Secret-SSID", "TraceSecretPass987", USB_ID):
+            self.assertNotIn(secret, raw)
+
+    def test_repair_gate_blocks_unhealthy_adapter_before_any_write_or_restart(self):
+        friendly = {guid: dict(info) for guid, info in self.friendly.items()}
+        friendly[USB_ID]["mac_address"] = "00-00-00-00-00-00"
+        entry = hotspot._ChannelModeEntry("0015", 1, 1)
+        manager = HotspotManager()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hotspot, "_prepare_driver_band", self.real_prepare_driver_band))
+            stack.enter_context(patch.object(hotspot, "_query_net_adapters", return_value=healthy_inventory(friendly)))
+            stack.enter_context(patch.object(hotspot, "_find_channel_mode_entry", return_value=entry))
+            write = stack.enter_context(patch.object(hotspot, "_write_channel_mode"))
+            restart = stack.enter_context(patch.object(hotspot, "_restart_net_adapter"))
+            with self.assertRaises(hotspot.DriverHealthBlocked) as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertIn("mac_zero", str(caught.exception))
+        self.assertIn("停止自动改写频段或重启网卡", str(caught.exception))
+        write.assert_not_called()
+        restart.assert_not_called()
+        self.assertEqual(manager.driver_repair_budget.used, 0)
+        self.assertEqual(manager.driver_repair_budget.actions, [])
+        self.assertFalse(manager.is_running)
+        self.assertEqual(FakeTetheringManager.created, [])
+
+    def test_matching_driver_mode_never_runs_repair_health_gate(self):
+        entry = hotspot._ChannelModeEntry("0015", 2, 1)
+        manager = HotspotManager()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hotspot, "_prepare_driver_band", self.real_prepare_driver_band))
+            stack.enter_context(patch.object(hotspot, "_find_channel_mode_entry", return_value=entry))
+            health = stack.enter_context(patch.object(hotspot, "_assess_driver_health"))
+            write = stack.enter_context(patch.object(hotspot, "_write_channel_mode"))
+            restart = stack.enter_context(patch.object(hotspot, "_restart_net_adapter"))
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        health.assert_not_called()
+        write.assert_not_called()
+        restart.assert_not_called()
+        self.assertEqual(manager.driver_repair_budget.used, 0)
+        self.assertFalse(manager.driver_mode_changed)
+        self.assertTrue(manager.is_running)
+
+    def test_healthy_mismatch_uses_single_gated_repair_and_counts_budget(self):
+        entry = hotspot._ChannelModeEntry("0015", 1, 1)
+        fresh = wifi_adapter(USB_ID)
+        self.wait_adapter.return_value = fresh
+        manager = HotspotManager()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hotspot, "_prepare_driver_band", self.real_prepare_driver_band))
+            stack.enter_context(patch.object(hotspot, "_query_net_adapters", return_value=healthy_inventory(self.friendly)))
+            stack.enter_context(patch.object(hotspot, "_find_channel_mode_entry", return_value=entry))
+            stack.enter_context(patch.object(hotspot, "_assess_driver_health", wraps=hotspot._assess_driver_health))
+            write = stack.enter_context(patch.object(hotspot, "_write_channel_mode"))
+            restart = stack.enter_context(patch.object(hotspot, "_restart_net_adapter"))
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        write.assert_called_once_with(entry, 2)
+        restart.assert_called_once_with(USB_ID)
+        self.wait_adapter.assert_called_once_with(self.runtime, USB_ID)
+        self.assertEqual(manager.driver_repair_budget.used, 1)
+        self.assertEqual(manager.driver_repair_budget.actions, ["write_and_reload"])
+        self.assertTrue(manager.driver_mode_changed)
+        self.assertIs(FakeTetheringManager.created[0][1], fresh.network_adapter)
+        self.assertTrue(manager.is_running)
+
+    def test_second_automatic_reload_is_denied_after_budget_spent(self):
+        entry = hotspot._ChannelModeEntry("0015", 2, 1)
+        fresh = wifi_adapter(USB_ID)
+        self.wait_adapter.return_value = fresh
+        self.verify_band.side_effect = ["2.4", "2.4"]
+        manager = HotspotManager()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hotspot, "_prepare_driver_band", self.real_prepare_driver_band))
+            stack.enter_context(patch.object(hotspot, "_query_net_adapters", return_value=healthy_inventory(self.friendly)))
+            stack.enter_context(patch.object(hotspot, "_find_channel_mode_entry", return_value=entry))
+            write = stack.enter_context(patch.object(hotspot, "_write_channel_mode"))
+            restart = stack.enter_context(patch.object(hotspot, "_restart_net_adapter"))
+            with self.assertRaises(HotspotError) as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "auto")
+        message = str(caught.exception)
+        self.assertIn("本次启动已经执行过一次受控驱动修复", message)
+        self.assertIn("5 GHz 优先启动失败", message)
+        write.assert_not_called()
+        restart.assert_called_once_with(USB_ID)
+        self.assertEqual(manager.driver_repair_budget.used, 1)
+        self.assertEqual(manager.driver_repair_budget.actions, ["reload_only"])
+        self.assertEqual(self.verify_band.call_count, 2)
+        self.assertFalse(manager.is_running)
+
+    def test_gated_restart_failure_restores_value_without_second_restart(self):
+        entry = hotspot._ChannelModeEntry("0015", 1, 1)
+        manager = HotspotManager()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hotspot, "_prepare_driver_band", self.real_prepare_driver_band))
+            stack.enter_context(patch.object(hotspot, "_query_net_adapters", return_value=healthy_inventory(self.friendly)))
+            stack.enter_context(patch.object(hotspot, "_find_channel_mode_entry", return_value=entry))
+            stack.enter_context(patch.object(hotspot, "_write_channel_mode"))
+            restart = stack.enter_context(patch.object(hotspot, "_restart_net_adapter", side_effect=HotspotError("重启失败")))
+            with self.assertRaisesRegex(HotspotError, "未再次自动重启网卡") as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+            write = hotspot._write_channel_mode
+        self.assertIn("重启失败", str(caught.exception))
+        self.assertEqual(write.call_count, 2)
+        restart.assert_called_once_with(USB_ID)
+        self.assertEqual(manager.driver_repair_budget.used, 1)
+        self.assertFalse(manager.is_running)
+
+    def test_health_assessment_rejects_each_missing_or_broken_signal(self):
+        def assess(change=None):
+            entries = {guid: dict(info) for guid, info in self.friendly.items()}
+            if change:
+                change(entries)
+            inventory = healthy_inventory(entries)
+            return hotspot._assess_driver_health(USB_ID, inventory)
+        self.assertTrue(assess().healthy)
+        self.assertEqual(assess(lambda e: e[USB_ID].update(status="Unknown")).reasons, ("adapter_status_unknown",))
+        self.assertIn("mac_missing", assess(lambda e: e[USB_ID].update(mac_address="")).reasons)
+        self.assertIn("mac_zero", assess(lambda e: e[USB_ID].update(mac_address="00-00-00-00-00-00")).reasons)
+        self.assertIn("mac_invalid", assess(lambda e: e[USB_ID].update(mac_address="not-a-mac")).reasons)
+        self.assertIn("pnp_identity_missing", assess(lambda e: e[USB_ID].update(pnp_device_id="")).reasons)
+        self.assertIn("wfd_child_missing", assess(lambda e: (e.pop(WFD3_ID), e.pop(WFD4_ID))).reasons)
+        self.assertFalse(hotspot._assess_driver_health(USB_ID, {}).healthy)
+        self.assertEqual(hotspot._assess_driver_health(USB_ID, None).reasons, ("network_snapshot_unavailable",))
+        self.assertEqual(hotspot._assess_driver_health(USB_ID, {WFD4_ID: self.friendly[WFD4_ID]}).reasons, ("adapter_missing",))
+        # A plain dict is the legacy schema-1 / PowerShell fallback snapshot: it has no
+        # trustworthy PnP health metadata and must not be used to authorize repair.
+        fallback = {guid: dict(info) for guid, info in self.friendly.items()}
+        self.assertIn("pnp_health_unavailable", hotspot._assess_driver_health(USB_ID, fallback).reasons)
+        detailed = healthy_inventory(self.friendly)
+        detailed.health[USB_ID] = {"pnp_problem": 28, "pnp_present": True}
+        self.assertIn("pnp_problem_28", hotspot._assess_driver_health(USB_ID, detailed).reasons)
+        absent = healthy_inventory(self.friendly)
+        absent.health[USB_ID] = {"pnp_present": False, "pnp_problem": None}
+        self.assertIn("pnp_not_present", hotspot._assess_driver_health(USB_ID, absent).reasons)
+        missing_field = healthy_inventory(self.friendly)
+        missing_field.health[USB_ID] = {"pnp_present": True}
+        self.assertIn("pnp_health_unavailable", hotspot._assess_driver_health(USB_ID, missing_field).reasons)
+
+    def test_repair_gate_rejects_fallback_snapshot_without_pnp_health_metadata(self):
+        entry = hotspot._ChannelModeEntry("0015", 1, 1)
+        manager = HotspotManager()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hotspot, "_prepare_driver_band", self.real_prepare_driver_band))
+            stack.enter_context(patch.object(hotspot, "_find_channel_mode_entry", return_value=entry))
+            write = stack.enter_context(patch.object(hotspot, "_write_channel_mode"))
+            restart = stack.enter_context(patch.object(hotspot, "_restart_net_adapter"))
+            with self.assertRaises(hotspot.DriverHealthBlocked) as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertIn("pnp_health_unavailable", str(caught.exception))
+        write.assert_not_called()
+        restart.assert_not_called()
+        self.assertEqual(manager.driver_repair_budget.used, 0)
+        self.assertFalse(manager.is_running)
 
 class LegacyHotspotTests(unittest.TestCase):
     HOSTED_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
@@ -2155,6 +2594,13 @@ class DnsProbeTests(unittest.TestCase):
         self.assertEqual(sock.queries, 3)
         self.assertEqual(sock.address, ("192.168.137.1", 53))
         self.assertGreater(clock.now, 1.0)
+        self.assertLessEqual(clock.now, hotspot._DNS_PROBE_WINDOW)
+
+    def test_background_window_covers_a_slow_first_client_dns_ready_after_20s(self):
+        result, sock, clock = self._probe(["timeout"] * 25 + ["ok"])
+        self.assertTrue(result)
+        self.assertEqual(sock.queries, 26)
+        self.assertGreater(clock.now, 20.0)
         self.assertLessEqual(clock.now, hotspot._DNS_PROBE_WINDOW)
 
     def test_ignores_bad_transaction_or_rcode_then_accepts_valid_answer(self):

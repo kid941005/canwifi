@@ -16,6 +16,8 @@ from gui.styles import MAIN_STYLE
 from gui.speedtest_dialog import SpeedTestDialog
 from gui.widgets import SignalArtwork
 
+_DNS_RECHECK_INTERVAL_MS = 15000
+
 class HotspotWorker(QThread):
     """在后台线程调用同步 WinRT 接口，避免启动/停止时卡住界面。"""
 
@@ -161,6 +163,9 @@ class MainWindow(QMainWindow):
         self._dns_probe_workers = set()
         self._dns_probe_generation = 0
         self._dns_check_state = "idle"
+        self._dns_recheck_timer = QTimer(self)
+        self._dns_recheck_timer.setSingleShot(True)
+        self._dns_recheck_timer.timeout.connect(self._recheck_dns_probe)
         self._autostart_worker = None
         self._autostart_status = None
         self._autostart_busy = False
@@ -281,6 +286,19 @@ class MainWindow(QMainWindow):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             self.activate_from_tray()
 
+    @property
+    def _close_retry_needed(self) -> bool:
+        """兼容只读视图；是否仍需清理只由热点生命周期决定。"""
+        lifecycle = getattr(self.hotspot, "lifecycle", None)
+        return bool(lifecycle is not None and lifecycle.cleanup_pending)
+
+    @_close_retry_needed.setter
+    def _close_retry_needed(self, value: bool) -> None:
+        # 旧代码/单测可能以赋值标记清理未完成；统一映射回后端状态，不保留第二份真相。
+        if value and getattr(self.hotspot, "is_running", False) and not self._close_retry_needed:
+            if hasattr(self.hotspot, "pending_cleanup"):
+                self.hotspot.pending_cleanup = True
+
     def closeEvent(self, event):
         """处理窗口关闭事件"""
         event.ignore()  # 忽略关闭事件
@@ -312,6 +330,22 @@ class MainWindow(QMainWindow):
         if not self.save_settings():
             QMessageBox.warning(self, "保存设置失败", self._settings_save_error or "无法安全保存热点密码。")
         if self.hotspot.is_running:
+            if getattr(self.hotspot, "pending_cleanup_after_start_timeout", False):
+                # 启动超时且停止接口无响应时，热点的真实状态已无法通过 WinRT 确认。
+                # 再点“退出”只会再次卡在 30 秒停止调用上，因此给出明确的驱动恢复指引，
+                # 由用户确认后直接退出；不会把这次退出说成热点已关闭。
+                reply = QMessageBox.question(
+                    self,
+                    "确认退出",
+                    "上一次启动热点超时，且 Windows 停止接口未响应，当前无法确认热点状态。\n"
+                    "是否仍然退出本工具？退出后请重新插拔 USB 无线网卡或重启电脑，再重新打开本工具。"
+                    "（也可以留在界面点击“重试关闭热点”再试一次。）",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+                self._finish_quit()
+                return
             reply = QMessageBox.question(
                 self,
                 "确认退出",
@@ -504,6 +538,10 @@ class MainWindow(QMainWindow):
                     message += f"\n实测热点 BSSID：{actual_bssid}"
                 else:
                     message += "\n已请求自定义热点 MAC，但未获得独立实测的 BSSID。"
+            if (not getattr(self.hotspot, "legacy_mode", False)
+                    and getattr(self.hotspot, "actual_band", None) is None
+                    and getattr(self.hotspot, "effective_band", None) in ("2.4", "5")):
+                message += "\n热点已由所选网卡承载；但另一张 Wi-Fi 网卡未能在扫描窗口内发现该热点信标，实际频段未独立确认。"
             if getattr(self.hotspot, "legacy_mode", False):
                 message += "\n此网卡使用 Windows 旧式承载网络（仅 2.4 GHz）；上行 Wi-Fi 已恢复并启用共享。"
             self.tray_icon.showMessage(
@@ -516,9 +554,12 @@ class MainWindow(QMainWindow):
             self._start_dns_probe()
         else:
             self._sync_hotspot_ui()
+            stopped_message = "热点服务已停止运行，热点网卡 MAC 设置已还原" if self._stopping_custom_mac else "热点服务已停止运行"
+            if getattr(self.hotspot, "stop_used_fallback", False):
+                stopped_message += "\nWindows 停止接口报告错误或超时，但已确认热点不再运行。"
             self.tray_icon.showMessage(
                 "WiFi热点已关闭",
-                "热点服务已停止运行，热点网卡 MAC 设置已还原" if self._stopping_custom_mac else "热点服务已停止运行",
+                stopped_message,
                 QSystemTrayIcon.MessageIcon.Information,
                 3000
             )
@@ -547,15 +588,18 @@ class MainWindow(QMainWindow):
         else:
             self._update_controls()
 
-    def _invalidate_dns_probe(self):
+    def _invalidate_dns_probe(self, reset_state=True):
         """让当前及所有旧探测结果失效；线程会收到取消信号并自行收尾。"""
+        self._dns_recheck_timer.stop()
         self._dns_probe_generation += 1
-        self._dns_check_state = "idle"
+        if reset_state:
+            self._dns_check_state = "idle"
         for worker in list(self._dns_probe_workers):
             worker.cancel()
 
-    def _start_dns_probe(self):
-        self._invalidate_dns_probe()
+    def _start_dns_probe(self, recheck=False):
+        was_failed = self._dns_check_state == "failed"
+        self._invalidate_dns_probe(reset_state=not recheck)
         if (self._quitting or not self.hotspot.is_running
                 or getattr(self.hotspot, "legacy_mode", False)):
             return
@@ -564,20 +608,33 @@ class MainWindow(QMainWindow):
         worker.checked.connect(self._on_dns_probe_checked)
         worker.finished.connect(lambda current=worker: self._on_dns_probe_finished(current))
         self._dns_probe_workers.add(worker)
-        self._dns_check_state = "checking"
+        if not (recheck and was_failed):
+            self._dns_check_state = "checking"
         worker.start()
         self._update_adapter_hint()
+
+    def _recheck_dns_probe(self):
+        """首次后台检查未通过后，在热点仍运行时只读复查；成功后自动清除告警。"""
+        if (self._quitting or not self.hotspot.is_running
+                or self._dns_check_state != "failed"):
+            return
+        self._start_dns_probe(recheck=True)
 
     def _on_dns_probe_checked(self, generation, ok):
         if generation != self._dns_probe_generation or not self.hotspot.is_running or self._quitting:
             return
+        was_failed = self._dns_check_state == "failed"
         self._dns_check_state = "ok" if ok else "failed"
         self._sync_hotspot_ui()
         self._update_adapter_hint()
-        if not ok:
+        if ok:
+            self._dns_recheck_timer.stop()
+        else:
+            self._dns_recheck_timer.start(_DNS_RECHECK_INTERVAL_MS)
+        if not ok and not was_failed:
             self.tray_icon.showMessage(
                 "热点 DNS 检查未通过",
-                "热点仍在运行，但网关 DNS 代理未返回解析结果，连接设备可能无法打开网页。请关闭热点后重试；下次启动前会尝试重置 Windows 共享服务。",
+                "热点仍在运行，但网关 DNS 代理未返回解析结果，连接设备可能无法打开网页。后台会继续只读复查；也可关闭热点后重试，下次启动前会尝试重置 Windows 共享服务。",
                 QSystemTrayIcon.MessageIcon.Warning,
                 7000
             )
@@ -911,7 +968,15 @@ class MainWindow(QMainWindow):
             return
         if self.hotspot.is_running:
             if self._close_retry_needed:
-                self._set_adapter_hint("关闭操作未完成。请根据刚才的错误提示处理后，再次点击“重试关闭热点”完成清理并还原热点网卡设置。", "error")
+                if getattr(self.hotspot, "pending_cleanup_after_start_timeout", False):
+                    self._set_adapter_hint(
+                        "启动超时且 Windows 停止接口未响应，USB 无线网卡驱动可能已被重置或卡住。"
+                        "请重新插拔该网卡或重启电脑；重启后再次打开本工具即可（不会保留待清理状态）。"
+                        "也可以从托盘菜单退出后再重试。",
+                        "error",
+                    )
+                else:
+                    self._set_adapter_hint("关闭操作未完成。请根据刚才的错误提示处理后，再次点击“重试关闭热点”完成清理并还原热点网卡设置。", "error")
                 return
             selected = next((item for item in self.adapters if item.id == self.hotspot.adapter_id), self._selected_adapter())
             band_text = self._band_description()
@@ -932,15 +997,26 @@ class MainWindow(QMainWindow):
                 tone = "running"
             if self.hotspot.driver_mode_changed and getattr(self.hotspot, "actual_band", None):
                 hint += " 已重载网卡驱动并确认频段。"
+            unverified_band = (
+                not getattr(self.hotspot, "legacy_mode", False)
+                and getattr(self.hotspot, "custom_mac", None) is None
+                and getattr(self.hotspot, "actual_band", None) is None
+                and getattr(self.hotspot, "effective_band", None) in ("2.4", "5")
+            )
+            if unverified_band:
+                hint += " 热点已由所选网卡承载；但另一张 Wi-Fi 网卡未能在扫描窗口内发现信标，实际频段未独立确认，请以连接设备的实际表现为准。"
+                tone = "warning"
+                note = "WinRT 启动成功且活动热点接口归属已确认；旁路独立扫描只返回了“未发现信标”，并不等于确认错频，因此没有关闭热点、重载网卡或回退。"
+                tooltip = (tooltip + "\n" + note) if tooltip else note
             if not getattr(self.hotspot, "legacy_mode", False):
                 if self._dns_check_state == "checking":
                     hint += " 正在后台检查热点 DNS 代理…"
                 elif self._dns_check_state == "ok":
                     hint += " DNS 代理检查通过。"
                 elif self._dns_check_state == "failed":
-                    hint += " DNS 代理检查未通过：热点已开启，但网关未能返回解析结果，连接设备可能无法打开网页。请关闭热点后重试；下次启动前会尝试重置 Windows 共享服务。"
+                    hint += " DNS 代理检查未通过：热点已开启，但网关未能返回解析结果，连接设备可能无法打开网页。后台将继续只读复查；请关闭热点后重试；下次启动前会尝试重置 Windows 共享服务。"
                     tone = "warning"
-                    note = "启动已完成；后台只读检查在 10 秒窗口内未得到网关 DNS 的解析结果。热点没有自动关闭，也没有改动网卡或共享服务。"
+                    note = "启动已完成；首轮后台只读检查未得到网关 DNS 的解析结果。热点没有自动关闭，也没有改动网卡或共享服务，随后会定时只读复查。"
                     tooltip = (tooltip + "\n" + note) if tooltip else note
             custom_mac = getattr(self.hotspot, "custom_mac", None)
             if custom_mac:
@@ -1001,13 +1077,15 @@ class MainWindow(QMainWindow):
             if actual:
                 return f"{actual}，已独立扫描实测确认"
             if getattr(self.hotspot, "fallback_from", None):
-                return "已回退到 2.4 GHz（未独立实测）"
+                return "已回退到 2.4 GHz，未独立实测确认"
             if effective == "5":
-                return "5 GHz 优先（未独立实测）"
+                return "5 GHz（优先），未独立实测确认"
             return "5 GHz 优先（失败回退 2.4 GHz）"
         requested_label = labels.get(requested, "")
         if actual and actual == requested_label:
             return f"{actual}，已独立扫描实测确认"
+        if requested_label and effective == requested:
+            return f"{requested_label}，未独立实测确认"
         return requested_label
 
     def _sync_hotspot_ui(self, failed=False):
@@ -1020,12 +1098,34 @@ class MainWindow(QMainWindow):
             self.toggle_action.setText("重试关闭热点" if self._close_retry_needed else "关闭热点")
             self.toggle_action.setIcon(self.svg_to_icon(self.power_off_svg))
             if self._close_retry_needed:
-                self._set_status_display("error", "关闭未完成", "热点尚未完全关闭", "驱动或 MAC 设置可能尚未恢复；请根据刚才的提示处理后重试。")
+                if getattr(self.hotspot, "pending_cleanup_after_start_timeout", False):
+                    self._set_status_display(
+                        "error", "关闭未完成", "热点启停未能确认",
+                        "启动超时且 Windows 停止接口未响应，USB 网卡驱动可能已被重置或卡住；"
+                        "请拔插该网卡或重启电脑后再试，也可从托盘菜单退出后重开。",
+                    )
+                else:
+                    self._set_status_display("error", "关闭未完成", "热点尚未完全关闭", "驱动或 MAC 设置可能尚未恢复；请根据刚才的提示处理后重试。")
             elif self._dns_check_state == "failed":
                 self._set_status_display(
                     "warning", "DNS 异常", "热点已开启，DNS 检查未通过",
-                    "热点仍在运行；网关 DNS 代理未返回解析结果，连接设备可能无法打开网页。请关闭热点后重试；下次启动前会尝试重置 Windows 共享服务。",
+                    "热点仍在运行；网关 DNS 代理未返回解析结果，连接设备可能无法打开网页。后台会继续只读复查；也可关闭热点后重试。",
                 )
+            elif (not getattr(self.hotspot, "legacy_mode", False)
+                    and getattr(self.hotspot, "custom_mac", None) is None
+                    and getattr(self.hotspot, "actual_band", None) is None
+                    and getattr(self.hotspot, "effective_band", None) in ("2.4", "5")):
+                if getattr(self.hotspot, "fallback_from", None):
+                    self._set_status_display(
+                        "warning", "已回退 · 频段未确认", "已请求回退到 2.4 GHz",
+                        "5 GHz 尝试失败后已按 2.4 GHz 回退启动；另一张网卡未能独立扫描确认最终频段。",
+                    )
+                else:
+                    requested_label = {"5": "5 GHz", "2.4": "2.4 GHz"}.get(self.hotspot.effective_band, "所选频段")
+                    self._set_status_display(
+                        "warning", "频段未确认", "热点已开启，实际频段未确认",
+                        f"热点已按 {requested_label} 请求启动并由所选网卡承载；另一张网卡未能独立扫描到信标。",
+                    )
             elif getattr(self.hotspot, "fallback_from", None):
                 actual = {"5": "5 GHz", "2.4": "2.4 GHz"}.get(getattr(self.hotspot, "actual_band", None), "2.4 GHz")
                 subtitle = "5 GHz 启动未成功，已自动回退；热点正在运行，可最小化到系统托盘。"

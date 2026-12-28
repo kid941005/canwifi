@@ -149,6 +149,29 @@ class WaitOperationTests(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
 
 
+class WifiEnumerationTimeoutTests(unittest.TestCase):
+    """core.hotspot._enumerate_wifi_adapters: a hung WinRT enumeration gets driver-reset guidance."""
+
+    def test_enumeration_timeout_cancels_operation_and_mentions_usb_replug_or_reboot(self):
+        operation = FakeOperation("STARTED")
+        runtime = SimpleNamespace(
+            AsyncStatus=RUNTIME.AsyncStatus,
+            WiFiAdapter=SimpleNamespace(find_all_adapters_async=lambda: operation),
+        )
+        clock = FakeClock()
+        with patch.object(hotspot, "_runtime", runtime), patch.object(hotspot, "time", clock):
+            with self.assertRaises(HotspotError) as raised:
+                hotspot._enumerate_wifi_adapters(runtime)
+        message = str(raised.exception)
+        self.assertEqual(type(raised.exception), HotspotError)
+        self.assertIn("读取 Wi-Fi 网卡超时（10 秒）", message)
+        self.assertIn("Wi-Fi 枚举没有响应", message)
+        self.assertIn("拔插该 USB 无线网卡", message)
+        self.assertIn("重启电脑", message)
+        self.assertEqual(operation.cancel_calls, 1)
+        self.assertEqual(operation.result_calls, 0)
+
+
 class CheckTetheringResultTests(unittest.TestCase):
     """core.hotspot._check_result: only explicit success/ALREADY_ON-on-start pass."""
 

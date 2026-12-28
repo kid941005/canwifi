@@ -8,7 +8,7 @@ use std::io;
 use std::mem::size_of;
 use std::ptr;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_DevNode_PropertyW, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CM_LOCATE_DEVNODE_PHANTOM,
+    CM_Get_DevNode_PropertyW, CM_Get_DevNode_Status, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CM_LOCATE_DEVNODE_PHANTOM,
 };
 use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_Parent, DEVPROPTYPE};
 use windows_sys::Win32::Foundation::{
@@ -28,7 +28,7 @@ use windows_sys::Win32::System::Registry::{
 
 const NETWORK_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Network\{4d36e972-e325-11ce-bfc1-08002be10318}";
 const ADAPTER_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Serialize)]
 struct Adapter {
@@ -39,6 +39,8 @@ struct Adapter {
     mac_address: String,
     pnp_device_id: String,
     parent_device_id: String,
+    pnp_present: bool,
+    pnp_problem: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -270,6 +272,27 @@ fn parent_device(pnp_id: &str) -> String {
     String::from_utf16_lossy(&text[..end])
 }
 
+fn pnp_health(pnp_id: &str) -> (bool, Option<u32>) {
+    if pnp_id.is_empty() {
+        return (false, None);
+    }
+    let pnp = wide(pnp_id);
+    let mut instance = 0u32;
+    let mut rc = unsafe { CM_Locate_DevNodeW(&mut instance, pnp.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+    let present = rc == 0;
+    if !present {
+        rc = unsafe { CM_Locate_DevNodeW(&mut instance, pnp.as_ptr(), CM_LOCATE_DEVNODE_PHANTOM) };
+        if rc != 0 {
+            return (false, None);
+        }
+    }
+    let mut status = 0u32;
+    let mut problem = 0u32;
+    let rc = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, instance, 0) };
+    // Without a trustworthy problem code, report the query failure rather than assuming OK.
+    (present, Some(if rc == 0 { problem } else { rc }))
+}
+
 fn snapshot() -> Result<Inventory, String> {
     let network_root = open_key(HKEY_LOCAL_MACHINE, NETWORK_CLASS)?;
     let class_root = open_key(HKEY_LOCAL_MACHINE, ADAPTER_CLASS)?;
@@ -304,6 +327,7 @@ fn snapshot() -> Result<Inventory, String> {
                 .filter(|s| !s.is_empty()))
             .or_else(|| (!name.is_empty()).then(|| name.clone()))
             .unwrap_or_default();
+        let (pnp_present, pnp_problem) = pnp_health(&pnp);
         adapters.push(Adapter {
             guid,
             name,
@@ -312,6 +336,8 @@ fn snapshot() -> Result<Inventory, String> {
             mac_address: mac,
             parent_device_id: parent_device(&pnp),
             pnp_device_id: pnp,
+            pnp_present,
+            pnp_problem,
         });
     }
     // Deterministic order by friendly name, matching normal network-list presentation.

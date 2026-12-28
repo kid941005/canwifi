@@ -17,7 +17,10 @@ import subprocess
 import time
 import threading
 import uuid
-from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
+from enum import Enum
 from types import SimpleNamespace
 from typing import Optional
 
@@ -66,6 +69,17 @@ _STATE_NAMES = {
     "IN_TRANSITION": "切换中",
 }
 
+# 启动超时多由老 USB 网卡驱动在 StartTethering 阶段无响应、被 Windows 重置引起。
+_START_TIMEOUT_HINT = (
+    "启动超时通常说明所选 Wi-Fi 网卡驱动没有响应或被 Windows 重置；"
+    "请重新插拔 USB 无线网卡或重启电脑后再试。"
+)
+_START_TIMEOUT_CLEANUP_HINT = (
+    "启动超时且停止接口也没有响应，通常是所选 USB Wi-Fi 网卡驱动被 Windows 重置或卡住了。"
+    "请重新插拔该 USB 无线网卡或重启电脑后再试；重启后再次打开本工具即可，待清理状态不会保留。"
+    "也可以从托盘菜单直接退出本工具，等驱动恢复后重新打开。"
+)
+
 # GUI 传入的频段键；None 表示不改动 Windows 已保存的频段。
 # "auto" 是“5 GHz 优先”策略的持久化键名，不是 WinRT 的 AUTO：
 # 先按 5 GHz 完整启动并实测，失败后才改用 2.4 GHz 重新启动。
@@ -89,10 +103,12 @@ _NET_CLASS_KEY = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bf
 _DRIVER_RESTART_TIMEOUT = 25.0
 _WFD_RECOVERY_TIMEOUT = 15.0
 _BAND_LABELS = {"2.4": "2.4 GHz", "5": "5 GHz", "6": "6 GHz"}
-_BAND_SCAN_TIMEOUT = 15.0
+# 信标扫描只是第二张网卡的旁路证据，不参与 WinRT 启动/绑定判定。超过窗口
+# 未扫到信标时不据此销毁已绑定的热点；缩短等待，避免把扫描漏报放大成十几秒卡顿。
+_BAND_SCAN_TIMEOUT = 8.0
 
 # 启动后的 WFD 接口状态可能比 WinRT 返回稍晚更新；看到其他卡的活动 WFD 时
-# 给一个短确认窗口，避免把尚未刷新的状态误报为错绑，同时远早于 15 秒信标扫描。
+# 给一个短确认窗口，避免把尚未刷新的状态误报为错绑，同时远早于 8 秒信标扫描。
 _HOTSPOT_BINDING_WAIT_TIMEOUT = 2.0
 _HOTSPOT_BINDING_POLL_INTERVAL = 0.15
 
@@ -100,7 +116,9 @@ _HOTSPOT_BINDING_POLL_INTERVAL = 0.15
 _ICS_GATEWAY = "192.168.137.1"
 _DNS_PROBE_NAME = "www.msftconnecttest.com"
 _DNS_PROBE_TIMEOUT = 0.65
-_DNS_PROBE_WINDOW = 10.0
+# 后台只读探测，不阻塞启动。共享服务重建 DNS 代理可能需要等第一次客户端关联，
+# 首轮 30 秒观察不足以判定代理失效；失败后由界面定时复查，恢复后清除告警。
+_DNS_PROBE_WINDOW = 30.0
 _DNS_PROBE_RETRY_INTERVAL = 0.25
 
 _ICS_RESTART_SCRIPT = r"""
@@ -156,6 +174,73 @@ class ObservedBandMismatch(HotspotError):
         self.observed = observed
 
 
+class TetheringStartTimeout(HotspotError):
+    """StartTetheringAsync 在限定时间内未完成（驱动可能无响应或被系统重置）。"""
+
+
+class WifiEnumerationTimeout(HotspotError):
+    """WiFiAdapter.find_all_adapters_async 在限定时间内未完成（枚举被异常网卡拖住）。"""
+
+
+@dataclass(frozen=True)
+class DriverHealth:
+    """自动修复前对所选网卡的只读健康评估；health 细节缺失时保守拒绝。"""
+
+    checked: bool
+    healthy: bool
+    reasons: tuple[str, ...] = ()
+
+
+class DriverHealthBlocked(HotspotError):
+    """所选网卡健康检查未通过，禁止自动写驱动参数或重启网卡。"""
+
+    def __init__(self, health: DriverHealth, message: str):
+        super().__init__(message)
+        self.health = health
+
+
+class DriverRepairLimitExceeded(HotspotError):
+    """本次启动的受控自动驱动修复次数已用尽。"""
+
+
+@dataclass
+class DriverRepairBudget:
+    """一次完整启动最多允许的自动驱动修复次数；写入与重载都先消耗额度。"""
+
+    limit: int = 1
+    used: int = 0
+    actions: list[str] = field(default_factory=list)
+
+    def consume(self, action: str) -> None:
+        if self.used >= self.limit:
+            raise DriverRepairLimitExceeded(
+                "本次启动已经执行过一次受控驱动修复；为避免反复重置网卡导致驱动卡死，"
+                "已停止继续自动改写频段或重启网卡。请稍后重试；若仍失败，请更新网卡驱动。"
+            )
+        self.used += 1
+        self.actions.append(action)
+
+
+_ACTIVE_DRIVER_REPAIR_GATE: ContextVar[Optional[object]] = ContextVar(
+    "canwifi_driver_repair_gate", default=None
+)
+
+
+@contextmanager
+def _driver_repair_scope(gate):
+    token = _ACTIVE_DRIVER_REPAIR_GATE.set(gate)
+    try:
+        yield
+    finally:
+        _ACTIVE_DRIVER_REPAIR_GATE.reset(token)
+
+
+def _authorize_driver_repair(action: str) -> None:
+    gate = _ACTIVE_DRIVER_REPAIR_GATE.get()
+    if gate is not None:
+        gate(action)
+
+
 @dataclass(frozen=True)
 class WifiAdapterInfo:
     """一张可用于创建热点的 Wi-Fi 网卡。id 是系统网卡 GUID。"""
@@ -183,6 +268,35 @@ class DriverBandPolicy:
     changed: bool = False
     previous_mode: Optional[int] = None
     applied_mode: Optional[int] = None
+
+
+class HotspotLifecycleState(str, Enum):
+    """后端热点的唯一持久生命周期；界面只读此状态，不自行推断。"""
+
+    STOPPED = "stopped"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    CLEANUP_PENDING = "cleanup_pending"
+
+
+@dataclass(frozen=True)
+class HotspotLifecycle:
+    """供界面和诊断读取的不可变生命周期快照。"""
+
+    state: HotspotLifecycleState
+    active: bool
+    cleanup_pending: bool
+    cleanup_after_start_timeout: bool
+
+
+_LIFECYCLE_TRANSITIONS = {
+    HotspotLifecycleState.STOPPED: frozenset({HotspotLifecycleState.STARTING, HotspotLifecycleState.STOPPING}),
+    HotspotLifecycleState.STARTING: frozenset({HotspotLifecycleState.RUNNING, HotspotLifecycleState.STOPPED, HotspotLifecycleState.CLEANUP_PENDING}),
+    HotspotLifecycleState.RUNNING: frozenset({HotspotLifecycleState.STOPPING}),
+    HotspotLifecycleState.STOPPING: frozenset({HotspotLifecycleState.STOPPED, HotspotLifecycleState.CLEANUP_PENDING}),
+    HotspotLifecycleState.CLEANUP_PENDING: frozenset({HotspotLifecycleState.STOPPING, HotspotLifecycleState.STOPPED}),
+}
 
 
 @dataclass(frozen=True)
@@ -274,7 +388,7 @@ def _canonical_guid(value) -> str:
         return str(value).strip("{}").lower()
 
 
-def _wait(operation, timeout: float, what: str):
+def _wait(operation, timeout: float, what: str, *, timeout_exc: type[HotspotError] = HotspotError):
     """同步等待 WinRT IAsyncOperation；PyWinRT 的异步对象不依赖 asyncio。"""
     runtime = _get_runtime()
     deadline = time.monotonic() + timeout
@@ -284,7 +398,7 @@ def _wait(operation, timeout: float, what: str):
                 operation.cancel()
             except Exception:
                 pass
-            raise HotspotError(f"{what}超时（{timeout:g} 秒），请稍后重试")
+            raise timeout_exc(f"{what}超时（{timeout:g} 秒），请稍后重试")
         time.sleep(0.05)
     if operation.status != runtime.AsyncStatus.COMPLETED:
         error_code = getattr(operation, "error_code", None)
@@ -316,6 +430,44 @@ def _wait_for_state(manager, wanted, timeout: float, what: str) -> None:
     if manager.tethering_operational_state != wanted:
         state = _enum_name(manager.tethering_operational_state)
         raise HotspotError(f"{what}失败：热点状态为{_STATE_NAMES.get(state, state)}")
+
+
+# 停止接口已经报错时，给 WinRT 一个短暂的收敛窗口；随后只读核对独立网卡快照。
+_STOP_CONFIRM_SETTLE_TIMEOUT = 1.0
+_STOP_CONFIRM_INTERVAL = 0.3
+_STOPPED_WFD_STATUSES = frozenset({"disconnected", "disabled", "dormant", "not present"})
+
+
+def _native_snapshot_confirms_hotspot_off(adapter_guid: str) -> bool:
+    """停止接口失败后，连续两次只读核对所选网卡的 WFD 子接口均已停止。"""
+    wanted = _canonical_guid(adapter_guid)
+    for sample in range(2):
+        try:
+            entries = _query_net_adapters()
+        except Exception:
+            return False
+        if not isinstance(entries, dict):
+            return False
+        chosen = entries.get(wanted)
+        if not isinstance(chosen, dict):
+            return False
+        parent_pnp = _canonical_pnp_device_id(chosen.get("pnp_device_id"))
+        if not parent_pnp:
+            return False
+        children = [
+            item for item in entries.values()
+            if isinstance(item, dict)
+            and _is_wifi_direct_adapter(item)
+            and _canonical_pnp_device_id(item.get("parent_device_id")) == parent_pnp
+        ]
+        # 没有子接口或状态未知时无法证明已关闭，不把枚举失败当作停止成功。
+        if not children:
+            return False
+        if any(str(item.get("status") or "").strip().casefold() not in _STOPPED_WFD_STATUSES for item in children):
+            return False
+        if sample == 0 and _STOP_CONFIRM_INTERVAL > 0:
+            time.sleep(_STOP_CONFIRM_INTERVAL)
+    return True
 
 
 def _query_net_adapters() -> dict:
@@ -389,7 +541,19 @@ else { ConvertTo-Json -InputObject $items -Compress }
 def _enumerate_wifi_adapters(runtime):
     """返回 [(guid, WiFiAdapter)]。网络卡夹具测试也通过这里注入。"""
     operation = runtime.WiFiAdapter.find_all_adapters_async()
-    adapters = list(_wait(operation, _WIFI_ENUM_TIMEOUT, "读取 Wi-Fi 网卡"))
+    try:
+        adapters = list(_wait(
+            operation, _WIFI_ENUM_TIMEOUT, "读取 Wi-Fi 网卡", timeout_exc=WifiEnumerationTimeout,
+        ))
+    except WifiEnumerationTimeout as exc:
+        # 1.7.13 真机：MediaTek 驱动被 NDIS 重置后，Windows 的 WiFiAdapter 枚举会一直
+        # 停在 STARTED（实测超过 60 秒），不只是本程序给的 10 秒太短。此时无法用
+        # 另一张网卡单独绕过；给出可操作的恢复指引，避免用户只反复点击“刷新网卡”。
+        raise HotspotError(
+            f"读取 Wi-Fi 网卡超时（{_WIFI_ENUM_TIMEOUT:g} 秒），Windows 的 Wi-Fi 枚举没有响应。"
+            "若此前热点异常退出，可能是 USB 无线网卡的驱动卡住；"
+            "请拔插该 USB 无线网卡或重启电脑后再试。"
+        ) from exc
     result = []
     for adapter in adapters:
         result.append((_canonical_guid(adapter.network_adapter.network_adapter_id), adapter))
@@ -946,6 +1110,55 @@ exit 0
         )
 
 
+def _assess_driver_health(adapter_guid: str, entries: Optional[dict]) -> DriverHealth:
+    """只读判断所选网卡是否适合执行自动驱动修复；任何缺失或不一致都拒绝。"""
+    if not isinstance(entries, dict) or not entries:
+        return DriverHealth(False, False, ("network_snapshot_unavailable",))
+    info = entries.get(adapter_guid)
+    if not isinstance(info, dict):
+        return DriverHealth(True, False, ("adapter_missing",))
+    reasons = []
+    status = str(info.get("status") or "").strip().casefold()
+    if status not in {"up", "disconnected", "dormant"}:
+        reasons.append("adapter_status_" + (status or "unknown"))
+    raw_mac = str(info.get("mac_address") or "").strip()
+    if not raw_mac:
+        reasons.append("mac_missing")
+    else:
+        compact_mac = re.sub(r"[:\-.\s]", "", raw_mac).upper()
+        if compact_mac and set(compact_mac) == {"0"}:
+            reasons.append("mac_zero")
+        else:
+            try:
+                normalize_mac_address(raw_mac)
+            except HotspotError:
+                reasons.append("mac_invalid")
+    if not str(info.get("pnp_device_id") or "").strip():
+        reasons.append("pnp_identity_missing")
+    if not _adapter_has_wifi_direct_child(adapter_guid, entries):
+        reasons.append("wfd_child_missing")
+    # 缺少原生 PnP 健康元数据（旧 schema 1 或 PowerShell 回退快照）时不能证明
+    # PnP 状态正常，不允许自动修复；频段已匹配的普通启动不经过这里。
+    health_details = getattr(entries, "health", None)
+    selected = health_details.get(adapter_guid) if isinstance(health_details, dict) else None
+    if not isinstance(selected, dict):
+        reasons.append("pnp_health_unavailable")
+    else:
+        if "pnp_problem" not in selected or "pnp_present" not in selected:
+            reasons.append("pnp_health_unavailable")
+        else:
+            problem = selected.get("pnp_problem")
+            if problem is not None:
+                try:
+                    if int(problem) != 0:
+                        reasons.append(f"pnp_problem_{int(problem)}")
+                except (TypeError, ValueError):
+                    reasons.append("pnp_problem_unknown")
+            if selected.get("pnp_present") is not True:
+                reasons.append("pnp_not_present")
+    return DriverHealth(True, not reasons, tuple(reasons))
+
+
 def _prepare_driver_band(
     adapter_guid: str, band_key: Optional[str], *, force_reload: bool = False
 ) -> DriverBandPolicy:
@@ -971,9 +1184,12 @@ def _prepare_driver_band(
         if force_reload:
             # 老 MediaTek 驱动可能保留上次发射频段，即使 ChannelMode 已正确。
             # 此时不重复写注册表，只重载所选热点网卡，让驱动重新读取当前值。
+            _authorize_driver_repair("reload_only")
             _restart_net_adapter(adapter_guid)
             return DriverBandPolicy(True, True, entry.mode, entry.mode)
         return DriverBandPolicy(True, False, entry.mode, entry.mode)
+    # 自动修复前先通过健康门禁并消耗本次启动的唯一修复额度。
+    _authorize_driver_repair("write_and_reload")
     try:
         _write_channel_mode(entry, desired)
     except OSError as exc:
@@ -985,6 +1201,17 @@ def _prepare_driver_band(
     try:
         _restart_net_adapter(adapter_guid)
     except Exception as exc:
+        if _ACTIVE_DRIVER_REPAIR_GATE.get() is not None:
+            # 受控路径不再为回滚做第二次自动重启（那会突破每次启动仅一次修复的额度）。
+            # 只写回原注册表值，由用户下一次明确操作或手动处理时再加载。
+            try:
+                _write_channel_mode(entry, entry.mode)
+            except Exception:
+                pass
+            message = "已写入频段设置，但重启网卡失败；已写回原驱动模式值，未再次自动重启网卡。"
+            if isinstance(exc, HotspotError):
+                raise HotspotError(message + str(exc)) from exc
+            raise HotspotError(message + "请刷新网卡列表后重试。") from exc
         try:
             _write_channel_mode(entry, entry.mode)
             _restart_net_adapter(adapter_guid)
@@ -1204,20 +1431,39 @@ class _StartupTrace:
             pass
 
 
-def _stop_tethering_manager(runtime, manager, what: str) -> None:
-    """停止一个 WinRT 热点管理器；已关闭时不重复调用 Stop。"""
-    if manager.tethering_operational_state != runtime.TetheringOperationalState.OFF:
+def _stop_tethering_manager(runtime, manager, what: str, adapter_guid: Optional[str] = None) -> bool:
+    """停止一个 WinRT 热点管理器；已关闭时不重复调用 Stop。
+
+    返回 True 表示 WinRT 停止接口报告错误/超时，但随后状态轮询或连续两次
+    只读原生网卡快照已确认热点关闭。没有 adapter_guid 或无法确认时仍抛出
+    原错误，绝不把超时直接当作停止成功。
+    """
+    if manager.tethering_operational_state == runtime.TetheringOperationalState.OFF:
+        return False
+    try:
         result = _wait(manager.stop_tethering_async(), _STOP_TIMEOUT, what)
         _check_result(result, what)
-        _wait_for_state(manager, runtime.TetheringOperationalState.OFF, _STATE_TIMEOUT, what)
+    except HotspotError as stop_error:
+        deadline = time.monotonic() + _STOP_CONFIRM_SETTLE_TIMEOUT
+        while manager.tethering_operational_state != runtime.TetheringOperationalState.OFF and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if manager.tethering_operational_state == runtime.TetheringOperationalState.OFF:
+            return True
+        if adapter_guid and _native_snapshot_confirms_hotspot_off(adapter_guid):
+            return True
+        raise stop_error
+    _wait_for_state(manager, runtime.TetheringOperationalState.OFF, _STATE_TIMEOUT, what)
+    return False
 
 
-def _configure_and_start(runtime, manager, ssid: str, passphrase: str, target_band) -> None:
+def _configure_and_start(
+    runtime, manager, ssid: str, passphrase: str, target_band, adapter_guid: Optional[str] = None
+) -> None:
     """按新凭据（以及可选频段）配置当前热点并等待启动完成。
 
     已开启的旧热点先停止，使其旧配置失效；调用方负责在异常时清理。
     """
-    _stop_tethering_manager(runtime, manager, "关闭旧热点")
+    _stop_tethering_manager(runtime, manager, "关闭旧热点", adapter_guid)
     config = manager.get_current_access_point_configuration()
     config.ssid = ssid
     config.passphrase = passphrase
@@ -1225,7 +1471,9 @@ def _configure_and_start(runtime, manager, ssid: str, passphrase: str, target_ba
         config.band = target_band
     # ConfigureAccessPointAsync 是 IAsyncAction：成功时没有返回值/状态对象。
     _wait(manager.configure_access_point_async(config), _CONFIGURE_TIMEOUT, "配置热点")
-    result = _wait(manager.start_tethering_async(), _START_TIMEOUT, "启动热点")
+    result = _wait(
+        manager.start_tethering_async(), _START_TIMEOUT, "启动热点", timeout_exc=TetheringStartTimeout
+    )
     _check_result(result, "启动热点")
     _wait_for_state(manager, runtime.TetheringOperationalState.ON, _STATE_TIMEOUT, "启动热点")
 
@@ -1248,7 +1496,9 @@ class HotspotManager:
         self.ssid: Optional[str] = None
         self.passphrase: Optional[str] = None
         self.adapter_id: Optional[str] = None
-        self.is_running = False
+        # 生命周期是唯一持久真相源；旧布尔字段只作为只读/测试兼容视图。
+        self._lifecycle_state = HotspotLifecycleState.STOPPED
+        self._cleanup_after_start_timeout = False
         self.band: Optional[str] = None
         # 只在当前实例第一次真正进入 WinRT 启动路径前预检一次；不写任何敏感信息。
         self._trace_path = trace_path
@@ -1261,6 +1511,9 @@ class HotspotManager:
         self.fallback_from: Optional[str] = None
         self.fallback_reason: Optional[str] = None
         self.driver_mode_changed = False
+        self.driver_repair_budget = DriverRepairBudget()
+        # 停止接口报错但独立核对确认关闭时置 True，供界面如实说明。
+        self.stop_used_fallback = False
         self.custom_mac: Optional[str] = None
         self.actual_bssid: Optional[str] = None
         self._mac_backup: Optional[_AdapterMacBackup] = None
@@ -1268,8 +1521,80 @@ class HotspotManager:
         # 旧式承载网络不使用 WinRT 管理器，单独保存其共享/虚拟网卡清理凭据。
         self._legacy_session: Optional[_LegacyHotspotSession] = None
         self.legacy_mode = False
-        # 启动失败后若热点未能停止或驱动 MAC 未能还原，保留清理凭据供用户重试。
-        self.pending_cleanup = False
+        # 备注：pending_cleanup / pending_cleanup_after_start_timeout 由生命周期派生。
+
+    @property
+    def lifecycle_state(self) -> HotspotLifecycleState:
+        """当前生命周期状态；写入只能通过内部显式转移。"""
+        return self._lifecycle_state
+
+    @property
+    def lifecycle(self) -> HotspotLifecycle:
+        """不可变快照，供 GUI/诊断作为单一真相源。"""
+        state = self._lifecycle_state
+        cleanup = state is HotspotLifecycleState.CLEANUP_PENDING
+        return HotspotLifecycle(
+            state=state,
+            active=state in (HotspotLifecycleState.RUNNING, HotspotLifecycleState.CLEANUP_PENDING),
+            cleanup_pending=cleanup,
+            cleanup_after_start_timeout=cleanup and self._cleanup_after_start_timeout,
+        )
+
+    def _transition(self, target: HotspotLifecycleState, *, after_start_timeout: bool = False) -> None:
+        current = self._lifecycle_state
+        if target is not current:
+            if target not in _LIFECYCLE_TRANSITIONS.get(current, frozenset()):
+                raise RuntimeError(f"非法热点状态转移：{current.value} -> {target.value}")
+            self._lifecycle_state = target
+        if target is HotspotLifecycleState.CLEANUP_PENDING:
+            self._cleanup_after_start_timeout = bool(after_start_timeout)
+        else:
+            self._cleanup_after_start_timeout = False
+
+    @property
+    def is_running(self) -> bool:
+        """兼容视图：仅表示热点/待清理资源仍由本管理器持有。"""
+        return self.lifecycle.active
+
+    @is_running.setter
+    def is_running(self, value: bool) -> None:
+        # 兼容历史测试直接注入运行态；生产代码只调用 _transition。
+        if value:
+            if not self.lifecycle.active:
+                self._lifecycle_state = HotspotLifecycleState.RUNNING
+                self._cleanup_after_start_timeout = False
+        else:
+            self._lifecycle_state = HotspotLifecycleState.STOPPED
+            self._cleanup_after_start_timeout = False
+
+    @property
+    def pending_cleanup(self) -> bool:
+        return self.lifecycle.cleanup_pending
+
+    @pending_cleanup.setter
+    def pending_cleanup(self, value: bool) -> None:
+        # 兼容测试注入；不改写原生命周期之外的状态语义。
+        if value:
+            if self._lifecycle_state is not HotspotLifecycleState.CLEANUP_PENDING:
+                self._lifecycle_state = HotspotLifecycleState.CLEANUP_PENDING
+                self._cleanup_after_start_timeout = False
+        else:
+            self._cleanup_after_start_timeout = False
+            if self._lifecycle_state is HotspotLifecycleState.CLEANUP_PENDING:
+                self._lifecycle_state = HotspotLifecycleState.RUNNING
+
+    @property
+    def pending_cleanup_after_start_timeout(self) -> bool:
+        return self.lifecycle.cleanup_after_start_timeout
+
+    @pending_cleanup_after_start_timeout.setter
+    def pending_cleanup_after_start_timeout(self, value: bool) -> None:
+        if value:
+            if self._lifecycle_state is not HotspotLifecycleState.CLEANUP_PENDING:
+                self._lifecycle_state = HotspotLifecycleState.CLEANUP_PENDING
+            self._cleanup_after_start_timeout = True
+        else:
+            self._cleanup_after_start_timeout = False
 
     def list_adapters(self):
         """枚举可作为热点网卡的 Wi-Fi 网卡，并标记当前正在提供互联网的网卡。"""
@@ -1335,11 +1660,21 @@ class HotspotManager:
             self._ics_preflight_done = False
         return ok
 
+    def _note_trace_lifecycle(self, trace: "_StartupTrace", error: Optional[BaseException] = None) -> None:
+        """只记录修复预算、健康原因与生命周期结果，不写入任何凭据。"""
+        trace.note("driver_repair_used", self.driver_repair_budget.used)
+        trace.note("driver_repair_actions", list(self.driver_repair_budget.actions))
+        trace.note("lifecycle_state", self.lifecycle_state.value)
+        if isinstance(error, DriverHealthBlocked):
+            trace.note("driver_health_reasons", list(error.health.reasons))
+
     def create_hotspot(self, ssid: str, passphrase: str, adapter_id: Optional[str] = None, band: Optional[str] = None, ssid_24: Optional[str] = None, custom_mac: Optional[str] = None) -> None:
         """用 adapter_id 指定的 Wi-Fi 网卡创建热点，共享当前互联网连接。
 
-        band="auto" 表示 5 GHz 优先：只有 5 GHz 完整启动并通过实际频段校验才
-        算成功；否则清理这次尝试并用 2.4 GHz 重新完成全部启动步骤。
+        band="auto" 表示 5 GHz 优先：5 GHz 启动失败，或独立扫描明确看到发射在
+        另一个频段时才清理并回退 2.4 GHz。WinRT 启动、活动 WFD 归属确认均通过，
+        但旁路扫描超时没有结论时保留热点并返回 actual_band=None，不把“未观测到”
+        当作“确认错频”。
         ssid 是 5 GHz 名称；ssid_24 不为 None 时，2.4 GHz 使用该名称（单频广播）。
         band=None 保留 Windows 原有频段设置。失败时抛出 HotspotError，成功后才
         把 is_running 置为 True。
@@ -1360,8 +1695,10 @@ class HotspotManager:
         if alt_ssid is not None:
             _validate_credentials(alt_ssid, passphrase)
         custom_mac_value = normalize_mac_address(custom_mac) if custom_mac is not None else None
-        if self.is_running:
-            raise HotspotError("热点已经在运行，请先关闭热点")
+        if self.lifecycle_state is not HotspotLifecycleState.STOPPED:
+            if self.lifecycle.active:
+                raise HotspotError("热点已经在运行，请先关闭热点")
+            raise HotspotError("热点正在启动或停止，请稍候")
 
         band_key = None if band is None else str(band).strip().lower()
         if band_key is not None and band_key not in _BAND_ATTEMPTS:
@@ -1369,6 +1706,7 @@ class HotspotManager:
         attempt_bands = _BAND_ATTEMPTS[band_key] if band_key is not None else (None,)
 
         self.ics_preflight_repaired = False
+        self.driver_repair_budget = DriverRepairBudget()
         trace = _StartupTrace(self._trace_path)
         trace.note("band_requested", band_key or "saved")
         trace.note("band_reload_retries", 0)
@@ -1377,6 +1715,7 @@ class HotspotManager:
         mac_backup = None
         mac_baseline = None
         pending_manager = None
+        self._transition(HotspotLifecycleState.STARTING)
         try:
             profile = runtime.NetworkInformation.get_internet_connection_profile()
             if profile is None:
@@ -1465,6 +1804,7 @@ class HotspotManager:
                     ssid, alt_ssid, band_key, passphrase,
                 )
                 trace.note("mode", "legacy")
+                self._note_trace_lifecycle(trace)
                 trace.finish("success")
                 return
             # 首次启动不再预检 SharedAccess，避免为尚未发生的 DNS 故障固定等待。
@@ -1517,6 +1857,18 @@ class HotspotManager:
                 target = _wait_for_wifi_adapter(runtime, chosen_guid)
                 _wait_for_adapter_physical_mac(chosen_guid, custom_mac_value)
 
+            def authorize_driver_repair(action: str) -> None:
+                health = _assess_driver_health(chosen_guid, _query_net_adapters())
+                if not health.healthy:
+                    reasons = "、".join(health.reasons) or "状态未知"
+                    raise DriverHealthBlocked(
+                        health,
+                        "所选 Wi-Fi 网卡当前健康状态不适合自动修复"
+                        f"（{reasons}）。为避免驱动挂起或再次重置网卡，已停止自动改写频段或重启网卡。"
+                        "请尝试重新插拔该 USB 无线网卡或重启电脑后再试；不要反复重启驱动。",
+                    )
+                self.driver_repair_budget.consume(action)
+
             reload_retry_count = 0
             for index, attempt_band in enumerate(attempt_bands):
                 attempt_ssid = alt_ssid if attempt_band == "2.4" and alt_ssid is not None else ssid
@@ -1530,7 +1882,8 @@ class HotspotManager:
                     driver_policy = None
                     try:
                         target_band = _resolve_band(runtime, attempt_band)
-                        driver_policy = _prepare_driver_band(chosen_guid, attempt_band)
+                        with _driver_repair_scope(authorize_driver_repair):
+                            driver_policy = _prepare_driver_band(chosen_guid, attempt_band)
                         if driver_policy.changed:
                             driver_mode_changed = True
                             # 网卡被重启过，旧 WinRT 对象可能失效，必须使用重新枚举的对象。
@@ -1541,7 +1894,9 @@ class HotspotManager:
                             raise HotspotError("Windows 无法为该网卡创建热点管理器（网卡可能不支持移动热点）")
                         trace.lap(stage_prefix + "create_manager")
                         try:
-                            _configure_and_start(runtime, manager, attempt_ssid, passphrase, target_band)
+                            _configure_and_start(
+                                runtime, manager, attempt_ssid, passphrase, target_band, adapter_guid=chosen_guid
+                            )
                             trace.lap(stage_prefix + "configure_and_start")
                             # 必须先确认实际发射接口，再做独立扫描；Windows 可能返回 SUCCESS
                             # 却把 AP 建到上行网卡（实测 Realtek + Intel 双 WiFi）。
@@ -1568,29 +1923,36 @@ class HotspotManager:
                             elif attempt_band is not None and scanner_guid is not None:
                                 attempt_actual_band = _verify_actual_band(attempt_ssid, scanner_guid)
                                 trace.lap(stage_prefix + "verify_actual_band")
-                                if attempt_actual_band is None and attempt_band in ("2.4", "5"):
-                                    raise HotspotError(
-                                        f"热点已启动，但另一张 Wi-Fi 网卡在 {_BAND_SCAN_TIMEOUT:g} 秒内"
-                                        "没有扫描到该热点，无法确认实际频段。请确认热点网卡正在发射信号，"
-                                        "更新其驱动后重试；也可改选“2.4 GHz”频段。"
-                                    )
+                                # WinRT 已成功启动，且上面已确认活动 WFD 接口属于所选
+                                # 热点网卡。旁路扫描超时只是“没有证据”，不是“实测错频”。
+                                # 1.7.10 真机中旧驱动重载后的 AP 已正常承载，但扫描器 15 秒
+                                # 未看到信标，旧逻辑因此关闭正常热点并回退，造成双重失败。
+                                # 保留热点并让界面明确显示频段未独立确认；只有确定
+                                # 扫到另一个频段（ObservedBandMismatch）才进入纠错/回退。
                                 _check_observed_band(attempt_band, attempt_actual_band)
                         except Exception as attempt_exc:
                             # 不要留下一个已经启动、却未登记到本管理器且频段/绑定不合格的热点。
                             # 如果清理本身失败，绝不能把「清理失败」当成可回退的普通启动失败：
                             # 必须保留管理器与驱动备份，让用户重试关闭并还原。
                             try:
-                                _stop_tethering_manager(runtime, manager, "清理未完成的热点")
+                                _stop_tethering_manager(runtime, manager, "清理未完成的热点", chosen_guid)
                                 trace.lap(stage_prefix + "cleanup_failed_attempt")
                             except Exception as cleanup_exc:
                                 failure = (
                                     attempt_exc if isinstance(attempt_exc, HotspotError)
                                     else HotspotError(f"启动热点失败：{attempt_exc}")
                                 )
-                                combined = HotspotError(
+                                cleanup_after_start_timeout = isinstance(attempt_exc, TetheringStartTimeout)
+                                cleanup_message = (
                                     f"{failure}\n此外，关闭未完成的热点失败，热点可能仍在运行：{cleanup_exc}"
                                 )
+                                if cleanup_after_start_timeout:
+                                    cleanup_message += "\n" + _START_TIMEOUT_CLEANUP_HINT
+                                combined = HotspotError(
+                                    cleanup_message
+                                )
                                 combined.pending_cleanup_manager = manager
+                                combined.pending_cleanup_after_start_timeout = cleanup_after_start_timeout
                                 raise combined from cleanup_exc
                             if (
                                 isinstance(attempt_exc, ObservedBandMismatch)
@@ -1606,9 +1968,10 @@ class HotspotManager:
                                 # 这里不重复写注册表，只受控重载所选热点网卡一次，
                                 # 然后重新完整启动并独立验证同一个请求频段。
                                 try:
-                                    reload_policy = _prepare_driver_band(
-                                        chosen_guid, attempt_band, force_reload=True
-                                    )
+                                    with _driver_repair_scope(authorize_driver_repair):
+                                        reload_policy = _prepare_driver_band(
+                                            chosen_guid, attempt_band, force_reload=True
+                                        )
                                 except Exception as reload_exc:
                                     reload_error = (
                                         reload_exc if isinstance(reload_exc, HotspotError)
@@ -1663,7 +2026,6 @@ class HotspotManager:
             if final_manager is None:
                 raise HotspotError("启动热点失败：没有可用的频段尝试")
         except Exception as exc:
-            trace.finish("failed", exc)
             failure = exc if isinstance(exc, HotspotError) else HotspotError(f"启动热点失败：{exc}")
             pending_backup_failure = getattr(exc, "pending_mac_backup", None) is not None
             if pending_manager is None and not pending_backup_failure and mac_backup is not None:
@@ -1688,11 +2050,21 @@ class HotspotManager:
                 self.custom_mac = custom_mac_value if mac_backup is not None else None
                 self.actual_bssid = None
                 self._mac_backup = mac_backup
-                self.pending_cleanup = True
-                self.is_running = True
+                self._transition(
+                    HotspotLifecycleState.CLEANUP_PENDING,
+                    after_start_timeout=bool(getattr(exc, "pending_cleanup_after_start_timeout", False)),
+                )
+                self._note_trace_lifecycle(trace, exc)
+                trace.finish("failed", exc)
                 if failure is exc:
                     raise
                 raise failure from exc
+            if self.lifecycle_state is HotspotLifecycleState.STARTING:
+                self._transition(HotspotLifecycleState.STOPPED)
+            if isinstance(failure, TetheringStartTimeout) and "\n" not in str(failure):
+                failure = TetheringStartTimeout(f"{failure}\n{_START_TIMEOUT_HINT}")
+            self._note_trace_lifecycle(trace, exc)
+            trace.finish("failed", exc)
             if failure is exc:
                 raise
             raise failure from exc
@@ -1710,11 +2082,15 @@ class HotspotManager:
         self.custom_mac = custom_mac_value
         self.actual_bssid = final_actual_bssid
         self._mac_backup = mac_backup
-        self.pending_cleanup = False
-        self.is_running = True
+        self._transition(HotspotLifecycleState.RUNNING)
         trace.note("effective_band", active_band or "saved")
         trace.note("driver_mode_changed", driver_mode_changed)
         trace.note("fallback", first_failure is not None)
+        self._note_trace_lifecycle(trace)
+        if final_actual_band is None and active_band in ("2.4", "5"):
+            trace.note("band_verification", "unverified")
+        elif final_actual_band is not None:
+            trace.note("band_verification", "confirmed")
         trace.note("dns_probe", "background")
         trace.finish("success")
 
@@ -1764,6 +2140,9 @@ class HotspotManager:
                 "这张网卡只有 Windows 旧式承载网络可用，它只支持 2.4 GHz，不能创建 5 GHz 热点。"
                 "请改选 2.4 GHz 或 5 GHz 优先（后者会直接使用 2.4 GHz）。"
             )
+        if self._lifecycle_state is HotspotLifecycleState.STOPPED:
+            # 仅私有单测会直接调用此方法；正常路径由 create_hotspot 已转入 STARTING。
+            self._transition(HotspotLifecycleState.STARTING)
         if alt_ssid is not None and band_key in ("auto", "2.4"):
             active_ssid = alt_ssid
         else:
@@ -1839,8 +2218,7 @@ class HotspotManager:
                 self.custom_mac = None
                 self.actual_bssid = None
                 self.legacy_mode = True
-                self.pending_cleanup = True
-                self.is_running = True
+                self._transition(HotspotLifecycleState.CLEANUP_PENDING)
                 detail = "；".join(dict.fromkeys(cleanup_errors)) or "系统网络资源尚未完全恢复"
                 raise HotspotError(
                     f"{original}\n此外，关闭未完成的旧式热点或恢复网卡失败：{detail}。热点可能仍在运行或上行网卡仍被停用，请再点击一次“关闭热点”重试恢复。"
@@ -1862,11 +2240,31 @@ class HotspotManager:
         self.custom_mac = None
         self.actual_bssid = None
         self.legacy_mode = True
-        self.pending_cleanup = False
-        self.is_running = True
+        self._transition(HotspotLifecycleState.RUNNING)
 
     def stop_hotspot(self) -> None:
         """停止本管理器创建/遗留的热点并还原 MAC；任一步失败都保留状态供重试。"""
+        self.stop_used_fallback = False
+        if self._lifecycle_state is HotspotLifecycleState.STARTING:
+            raise HotspotError("热点正在启动，请稍候再关闭")
+        if self._lifecycle_state is HotspotLifecycleState.STOPPING:
+            raise HotspotError("热点正在停止，请稍候")
+        if self._lifecycle_state is HotspotLifecycleState.STOPPED:
+            if self._legacy_session is None and self._tethering_manager is None and self._mac_backup is None:
+                self.legacy_mode = False
+                return
+            self._transition(HotspotLifecycleState.STOPPING)
+        elif self.lifecycle.active:
+            self._transition(HotspotLifecycleState.STOPPING)
+        try:
+            self._stop_hotspot_resources()
+        except Exception:
+            if self._lifecycle_state is HotspotLifecycleState.STOPPING:
+                self._transition(HotspotLifecycleState.CLEANUP_PENDING)
+            raise
+
+    def _stop_hotspot_resources(self) -> None:
+        """执行停止；由 stop_hotspot 负责开始/结束状态转移。"""
         if self._legacy_session is not None:
             remaining, errors = self._cleanup_legacy_session(self._legacy_session)
             if errors or remaining.ics_bound or remaining.hosted_running or remaining.disabled_adapters:
@@ -1890,20 +2288,18 @@ class HotspotManager:
             self.custom_mac = None
             self.actual_bssid = None
             self.legacy_mode = False
-            self.is_running = False
-            self.pending_cleanup = False
+            self._transition(HotspotLifecycleState.STOPPED)
             return
         if self._tethering_manager is None and self._mac_backup is None:
             self.legacy_mode = False
-            self.is_running = False
-            self.pending_cleanup = False
+            self._transition(HotspotLifecycleState.STOPPED)
             return
 
         manager = self._tethering_manager
         if manager is not None:
             try:
                 runtime = _get_runtime()
-                _stop_tethering_manager(runtime, manager, "停止热点")
+                self.stop_used_fallback = _stop_tethering_manager(runtime, manager, "停止热点", self.adapter_id)
             except HotspotError:
                 raise
             except Exception as exc:
@@ -1929,9 +2325,7 @@ class HotspotManager:
         self._mac_backup = None
         self._legacy_session = None
         self.legacy_mode = False
-        self.pending_cleanup = False
-        self.is_running = False
-
+        self._transition(HotspotLifecycleState.STOPPED)
 
 
 def hotspot_is_active() -> Optional[bool]:

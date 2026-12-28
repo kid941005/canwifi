@@ -141,6 +141,41 @@ class LegacyDiscoveryTests(unittest.TestCase):
             found = launcher.find_legacy_instances(current)
         self.assertEqual([p.pid for p in found], [316])
 
+    def test_previous_canwifi_1710_is_detected_as_an_old_release_for_1711(self):
+        current = r"D:\canwifi\canwifi-1.7.11.exe"
+        with patch.object(launcher.win32process, "EnumProcesses", return_value=[317]), \
+             patch.object(launcher, "_query_image_path", return_value=r"D:\canwifi\canwifi-1.7.10.exe"):
+            found = launcher.find_legacy_instances(current)
+        self.assertEqual([p.pid for p in found], [317])
+
+    def test_previous_canwifi_1711_is_detected_as_an_old_release_for_1712(self):
+        current = r"D:\canwifi\canwifi-1.7.12.exe"
+        with patch.object(launcher.win32process, "EnumProcesses", return_value=[318]), \
+             patch.object(launcher, "_query_image_path", return_value=r"D:\canwifi\canwifi-1.7.11.exe"):
+            found = launcher.find_legacy_instances(current)
+        self.assertEqual([p.pid for p in found], [318])
+
+    def test_previous_canwifi_1712_is_detected_as_an_old_release_for_1713(self):
+        current = r"D:\canwifi\canwifi-1.7.13.exe"
+        with patch.object(launcher.win32process, "EnumProcesses", return_value=[319]), \
+             patch.object(launcher, "_query_image_path", return_value=r"D:\canwifi\canwifi-1.7.12.exe"):
+            found = launcher.find_legacy_instances(current)
+        self.assertEqual([p.pid for p in found], [319])
+
+    def test_previous_canwifi_1713_is_detected_as_an_old_release_for_1714(self):
+        current = r"D:\canwifi\canwifi-1.7.14.exe"
+        with patch.object(launcher.win32process, "EnumProcesses", return_value=[320]), \
+             patch.object(launcher, "_query_image_path", return_value=r"D:\canwifi\canwifi-1.7.13.exe"):
+            found = launcher.find_legacy_instances(current)
+        self.assertEqual([p.pid for p in found], [320])
+
+    def test_previous_canwifi_1714_is_detected_as_an_old_release_for_180(self):
+        current = r"D:\canwifi\canwifi-1.8.0.exe"
+        with patch.object(launcher.win32process, "EnumProcesses", return_value=[321]), \
+             patch.object(launcher, "_query_image_path", return_value=r"D:\canwifi\canwifi-1.7.14.exe"):
+            found = launcher.find_legacy_instances(current)
+        self.assertEqual([p.pid for p in found], [321])
+
     def test_current_executable_is_never_treated_as_old_even_if_user_renamed_it(self):
         current = r"D:\LiteWifi\dist\WiFi热点管理工具-5GHz修复版.exe"
         with patch.object(launcher.win32process, "EnumProcesses", return_value=[201, 202]), \

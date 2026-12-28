@@ -26,6 +26,8 @@ def _record():
         "mac_address": "20-0D-B0-45-23-C3",
         "pnp_device_id": PNP_WFD,
         "parent_device_id": PNP_PARENT,
+        "pnp_present": True,
+        "pnp_problem": 0,
     }
 
 
@@ -34,7 +36,7 @@ def _fields(record):
 
 
 def _snapshot(*records):
-    return {"schema": 1, "adapters": list(records)}
+    return {"schema": 2, "adapters": list(records)}
 
 
 def _payload(value):
@@ -47,6 +49,44 @@ class NativeSnapshotParsingTests(unittest.TestCase):
         record["ignored"] = "not part of the inventory contract"
         result = netprobe._parse_snapshot(_payload(_snapshot(record)))
         self.assertEqual(result, {GUID_LOWER: _fields(_record())})
+        self.assertEqual(result.health, {GUID_LOWER: {"pnp_present": True, "pnp_problem": 0}})
+
+    def test_health_metadata_accepts_absent_and_nonzero_problem(self):
+        record = _record()
+        record["pnp_present"] = False
+        record["pnp_problem"] = None
+        result = netprobe._parse_snapshot(_payload(_snapshot(record)))
+        self.assertEqual(result.health[GUID_LOWER], {"pnp_present": False, "pnp_problem": None})
+        record["pnp_present"] = True
+        record["pnp_problem"] = 22
+        result = netprobe._parse_snapshot(_payload(_snapshot(record)))
+        self.assertEqual(result.health[GUID_LOWER], {"pnp_present": True, "pnp_problem": 22})
+
+    def test_legacy_schema_one_snapshot_still_accepted_without_health_claim(self):
+        record = _fields(_record())
+        value = {"schema": 1, "adapters": [_record()]}
+        for adapter in value["adapters"]:
+            adapter.pop("pnp_present")
+            adapter.pop("pnp_problem")
+        result = netprobe._parse_snapshot(_payload(value))
+        self.assertEqual(result, {GUID_LOWER: record})
+        self.assertNotIsInstance(result, netprobe.AdapterInventory)
+
+    def test_schema_two_requires_valid_health_metadata(self):
+        for field, bad_values in (
+            ("pnp_present", (None, 0, 1, "true", [])),
+            ("pnp_problem", (-1, 0x100000000, "0", 2.0, True, [])),
+        ):
+            for bad in bad_values:
+                record = _record()
+                record[field] = bad
+                with self.subTest(field=field, bad=bad):
+                    self.assertIsNone(netprobe._parse_snapshot(_payload(_snapshot(record))))
+        for field in ("pnp_present", "pnp_problem"):
+            record = _record()
+            record.pop(field)
+            with self.subTest(missing=field):
+                self.assertIsNone(netprobe._parse_snapshot(_payload(_snapshot(record))))
 
     def test_guid_braces_and_case_are_accepted(self):
         for guid in (GUID_LOWER, GUID_UPPER, "  {" + GUID_LOWER.upper() + "}  "):
@@ -55,8 +95,8 @@ class NativeSnapshotParsingTests(unittest.TestCase):
             with self.subTest(guid=guid):
                 self.assertEqual(netprobe._parse_snapshot(_payload(_snapshot(record))), {GUID_LOWER: _fields(record)})
 
-    def test_schema_version_must_be_integer_one(self):
-        for schema in (0, 2, "1", 1.0, True, None):
+    def test_schema_version_must_be_supported_integer(self):
+        for schema in (0, 3, "1", "2", 1.0, 2.0, True, None):
             value = _snapshot(_record())
             value["schema"] = schema
             with self.subTest(schema=schema):
