@@ -147,7 +147,7 @@ class SpeedTestDialog(QDialog):
         tip_layout.setContentsMargins(11, 9, 11, 9)
         tip_layout.setSpacing(0)
         note = QLabel(
-            "测速服务：Cloudflare · 通常约 10–20 秒\n"
+            "测速服务：Cloudflare（延迟/上传）+ SJTUG 镜像（下载）· 通常约 10–20 秒\n"
             "最多消耗约 200 MB 流量（网速越快消耗越多）。\n"
             "结果仅反映本机当前互联网速度的大致水平，不代表运营商签约带宽，\n"
             "也不等于手机经热点上网的速度。"

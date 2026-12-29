@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -184,7 +185,48 @@ class NativeSnapshotLaunchTests(unittest.TestCase):
         expected = Path(netprobe.__file__).resolve().parent.parent / "native" / "bin" / "canwifi-netprobe.exe"
         self.assertEqual(netprobe._probe_path(), expected)
         with patch.object(sys, "frozen", True, create=True), patch.object(sys, "_MEIPASS", r"C:\bundle\_internal", create=True):
-            self.assertEqual(netprobe._probe_path(), Path(r"C:\bundle\_internal") / "native" / "canwifi-netprobe.exe")
+            expected_frozen = Path(sys.executable).resolve().parent / "_internal" / "native" / "canwifi-netprobe.exe"
+            self.assertEqual(netprobe._probe_path(), expected_frozen)
+
+    def test_frozen_query_refuses_to_execute_when_install_directory_is_not_protected(self):
+        from core.protected_paths import ProtectedPathError
+
+        with patch.object(sys, "frozen", True, create=True), \
+             patch.object(netprobe, "ensure_protected_install_directory", side_effect=ProtectedPathError("unsafe")) as gate, \
+             patch.object(netprobe.subprocess, "run") as run:
+            self.assertIsNone(netprobe.query_net_adapters())
+        gate.assert_called_once()
+        run.assert_not_called()
+
+    def test_frozen_query_runs_only_fixed_helper_inside_protected_install_tree(self):
+        install_dir = r"C:\Program Files\canwifi"
+        payload = _payload(_snapshot(_record()))
+        completed = SimpleNamespace(returncode=0, stdout=payload, stderr=b"")
+        with patch.object(sys, "frozen", True, create=True), \
+             patch.object(sys, "executable", install_dir + r"\canwifi.exe", create=True), \
+             patch.object(netprobe, "ensure_protected_install_directory", return_value=Path(install_dir)) as gate, \
+             patch.object(netprobe.subprocess, "run", return_value=completed) as run:
+            result = netprobe.query_net_adapters()
+        self.assertIsNotNone(result)
+        gate.assert_called_once_with(Path(install_dir))
+        expected = str(Path(install_dir) / "_internal" / "native" / "canwifi-netprobe.exe")
+        self.assertEqual(run.call_args.args[0], [expected])
+        self.assertNotIn("_MEIPASS", str(run.call_args.args[0][0]))
+
+
+    def test_l13_m0_frozen_probe_must_not_run_from_transient_extraction_dir(self):
+        with tempfile.TemporaryDirectory() as install_dir, tempfile.TemporaryDirectory() as extraction_dir:
+            executable = Path(install_dir) / "canwifi.exe"
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch.object(sys, "executable", str(executable), create=True), \
+                 patch.object(sys, "_MEIPASS", extraction_dir, create=True):
+                resolved = Path(netprobe._probe_path()).resolve()
+            self.assertTrue(
+                resolved.is_relative_to(Path(install_dir).resolve()),
+                f"helper escaped the protected install tree: {resolved}",
+            )
+            self.assertFalse(resolved.is_relative_to(Path(extraction_dir).resolve()))
+
 
 
 class HotspotNativeIntegrationTests(unittest.TestCase):

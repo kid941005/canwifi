@@ -1,4 +1,4 @@
-"""测速核心离线测试：使用假的 Cloudflare 连接，不消耗真实流量。"""
+"""测速核心离线测试：使用假的测速连接，不消耗真实流量。"""
 
 import threading
 import time
@@ -12,10 +12,19 @@ from core.speedtest import (
 )
 
 
+_AUTO = object()
+
+
 class FakeResponse:
-    def __init__(self, status=200, body=b""):
+    def __init__(self, status=200, body=b"", content_length=_AUTO):
         self.status = status
         self._body = body
+        self._content_length = len(body) if content_length is _AUTO else content_length
+
+    def getheader(self, name, default=None):
+        if name.lower() == "content-length":
+            return None if self._content_length is None else str(self._content_length)
+        return default
 
     def read(self, amount=None):
         if not self._body:
@@ -30,21 +39,26 @@ class FakeResponse:
 class FakeCloudflare:
     """模拟延迟、下载与上传端点，并可只让指定线程失败。"""
 
-    def __init__(self, latency_status=200, download_status=200,
+    def __init__(self, latency_status=200, download_status=206,
                  upload_status=200, fail_download_slots=(),
-                 fail_upload_slots=(), download_body_bytes=131072):
+                 fail_upload_slots=(), download_body_bytes=131072,
+                 download_content_length=_AUTO):
         self.latency_status = latency_status
         self.download_status = download_status
         self.upload_status = upload_status
         self.fail_download_slots = set(fail_download_slots)
         self.fail_upload_slots = set(fail_upload_slots)
         self.download_body = b"d" * download_body_bytes
+        self.download_content_length = download_content_length
         self.connections = []
         self.requests = []
+        self.hosts = []
         self.successful_uploads = 0
         self.successful_download_responses = 0
 
     def connect(self, *args, **kwargs):
+        if args:
+            self.hosts.append(args[0])
         connection = FakeConnection(self)
         self.connections.append(connection)
         return connection
@@ -85,7 +99,10 @@ class FakeConnection:
                 raise ConnectionResetError("simulated download failure")
             if 200 <= network.download_status < 300:
                 network.successful_download_responses += 1
-                return FakeResponse(network.download_status, network.download_body)
+                return FakeResponse(
+                    network.download_status, network.download_body,
+                    content_length=network.download_content_length,
+                )
             return FakeResponse(network.download_status)
         if self.path == speedtest.UPLOAD_PATH:
             slot = self._slot()
@@ -161,8 +178,13 @@ class SharedRateConnection:
 class SharedRateResponse:
     def __init__(self, network):
         self.network = network
-        self.status = 200
+        self.status = 206
         self.remaining = network.body_size
+
+    def getheader(self, name, default=None):
+        if name.lower() == "content-length":
+            return str(self.network.body_size)
+        return default
 
     def read(self, amount):
         take = min(amount, self.remaining, self.network.chunk_size)
@@ -248,7 +270,7 @@ class SpeedTestCoreTests(unittest.TestCase):
         self.assertGreater(result.latency_ms, 0.0)
         self.assertGreater(result.download_mbps, 0.0)
         self.assertGreater(result.upload_mbps, 0.0)
-        self.assertEqual(result.server, "Cloudflare")
+        self.assertEqual(result.server, "Cloudflare / SJTUG")
         self.assertEqual(events[-1].stage, "done")
         self.assertEqual(events[-1].percent, 100)
         self.assertEqual(events[-1].latency_ms, result.latency_ms)
@@ -264,6 +286,20 @@ class SpeedTestCoreTests(unittest.TestCase):
         self.assertTrue(all(conn.closed for conn in network.connections))
         self.assertTrue(all(headers.get("User-Agent", "").startswith(f"canwifi/{speedtest.APP_VERSION}")
                             for _, _, headers in network.requests))
+        # 延迟/上传仍走 Cloudflare；下载走 SJTUG 镜像，且每个请求都带精确 Range。
+        self.assertIn(speedtest.SPEEDTEST_HOST, network.hosts)
+        self.assertIn(speedtest.DOWNLOAD_HOST, network.hosts)
+        download_requests = [
+            (path, headers) for method, path, headers in network.requests
+            if method == "GET" and path == speedtest.DOWNLOAD_PATH
+        ]
+        self.assertTrue(download_requests)
+        self.assertTrue(all(
+            headers.get("Range", "").startswith("bytes=")
+            and headers["Range"].endswith(f"-{speedtest.DOWNLOAD_BYTES_PER_REQUEST - 1}")
+            for _, headers in download_requests
+        ))
+        self.assertEqual(speedtest.DOWNLOAD_PATH, "/ubuntu/ls-lR.gz")
 
     def test_slow_thread_start_does_not_consume_measurement_window(self):
         """线程创建很慢时，仍要给每个工作线程同样的测量机会。"""
@@ -448,6 +484,11 @@ class SpeedTestCoreTests(unittest.TestCase):
                 self.status = 200
                 self.calls = 0
 
+            def getheader(self, name, default=None):
+                if name.lower() == "content-length":
+                    return "25000000"
+                return default
+
             def read(self, amount):
                 self.calls += 1
                 if self.calls <= 5:
@@ -582,6 +623,77 @@ class SpeedTestCoreTests(unittest.TestCase):
         self.assertEqual(connections, [])
         leaked = [item.name for item in threading.enumerate() if item.name.startswith("canwifi-speed-")]
         self.assertEqual(leaked, [])
+
+
+    def test_download_never_reads_past_per_thread_budget_when_server_sends_more(self):
+        network = FakeCloudflare(download_body_bytes=300_000)
+        real_window = speedtest._TransferWindow
+        windows = []
+
+        def capture_window(*args, **kwargs):
+            window = real_window(*args, **kwargs)
+            windows.append(window)
+            return window
+
+        with patch.object(speedtest, "_new_connection", side_effect=network.connect), \
+             patch.object(speedtest, "_TransferWindow", side_effect=capture_window), \
+             patch.object(speedtest, "DOWNLOAD_THREADS", 1), \
+             patch.object(speedtest, "DOWNLOAD_BYTES_PER_REQUEST", 131072), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", 1.0), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.01):
+            mbps = speedtest._download_test(threading.Event(), 1.0, None)
+        self.assertGreater(mbps, 0.0)
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0].total_bytes(), 131072)
+        self.assertEqual(len(network.requests), 1)
+        self.assertEqual(network.requests[0][2].get("Range"), "bytes=0-131071")
+        self.assertTrue(all(conn.closed for conn in network.connections))
+
+    def test_download_accepts_full_200_response_with_enough_bytes(self):
+        network = FakeCloudflare(download_status=200, download_body_bytes=131072)
+        with patch.object(speedtest, "_new_connection", side_effect=network.connect), \
+             patch.object(speedtest, "DOWNLOAD_THREADS", 1), \
+             patch.object(speedtest, "DOWNLOAD_BYTES_PER_REQUEST", 131072), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", 1.0), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.01):
+            mbps = speedtest._download_test(threading.Event(), 1.0, None)
+        self.assertGreater(mbps, 0.0)
+        self.assertEqual(network.successful_download_responses, 1)
+        self.assertTrue(all(conn.closed for conn in network.connections))
+
+    def test_download_rejects_short_200_payload_instead_of_counting_html(self):
+        network = FakeCloudflare(download_status=200, download_body_bytes=1024)
+        with self.assertRaises(SpeedTestError) as caught:
+            self._run_short(network)
+        message = str(caught.exception)
+        self.assertIn("下载测速失败", message)
+        self.assertIn("数据不符合预期", message)
+        self.assertIn("至少需要", message)
+        self.assertEqual(network.successful_uploads, 0)
+
+    def test_download_rejects_success_response_without_content_length(self):
+        network = FakeCloudflare(download_body_bytes=131072,
+                                 download_content_length=None)
+        with self.assertRaises(SpeedTestError) as caught:
+            self._run_short(network)
+        message = str(caught.exception)
+        self.assertIn("下载测速失败", message)
+        self.assertIn("Content-Length", message)
+        self.assertEqual(network.successful_uploads, 0)
+
+    def test_download_resumes_from_received_offset_after_short_partial(self):
+        network = FakeCloudflare(download_body_bytes=65536)
+        with patch.object(speedtest, "_new_connection", side_effect=network.connect), \
+             patch.object(speedtest, "DOWNLOAD_THREADS", 1), \
+             patch.object(speedtest, "DOWNLOAD_BYTES_PER_REQUEST", 131072), \
+             patch.object(speedtest, "DOWNLOAD_DURATION", 1.0), \
+             patch.object(speedtest, "EMIT_INTERVAL", 0.01):
+            mbps = speedtest._download_test(threading.Event(), 1.0, None)
+        self.assertGreater(mbps, 0.0)
+        ranges = [headers.get("Range") for _, path, headers in network.requests
+                  if path == speedtest.DOWNLOAD_PATH]
+        self.assertEqual(ranges, ["bytes=0-131071", "bytes=65536-131071"])
+        self.assertTrue(all(conn.closed for conn in network.connections))
 
 
 if __name__ == "__main__":

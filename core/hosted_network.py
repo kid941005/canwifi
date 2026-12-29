@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import subprocess
 import uuid
+import json
 from typing import Iterable
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -181,6 +182,62 @@ def _clear_home_net_lines(variable: str) -> list[str]:
         "}",
         "if ($stillBound.Count -gt 0) { throw 'HomeNet ICS flags remained' }",
     ]
+
+
+def read_ics_sharing(guids: Iterable[str]) -> dict[str, dict]:
+    """只读查询指定网卡的 HNetCfg 共享状态；不启用、停用或修改任何连接。
+
+    返回 {规范 GUID: {"enabled": bool, "type": 0 公用 | 1 专用}}。查询失败、
+    超时或返回格式异常时抛 HostedNetworkError，由调用方视为“无法确认”。
+    """
+    wanted = ", ".join("'" + _guid_braced(guid) + "'" for guid in guids)
+    if not wanted:
+        return {}
+    script = _nl().join([
+        _PS_PREFIX + "$ErrorActionPreference = 'Stop';",
+        "$wanted = @(" + wanted + ")",
+        "$rows = @()",
+        "try { $manager = New-Object -ComObject HNetCfg.HNetShare } catch { exit 52 }",
+        "foreach ($connection in @($manager.EnumEveryConnection)) {",
+        "    try {",
+        "        $props = $manager.NetConnectionProps($connection)",
+        "        $guid = [string]$props.Guid",
+        "        if ($wanted -notcontains $guid) { continue }",
+        "        $sharing = $manager.INetSharingConfigurationForINetConnection($connection)",
+        "        $rows += [pscustomobject]@{ guid = $guid; enabled = [bool]$sharing.SharingEnabled; type = [int]$sharing.SharingConnectionType }",
+        "    } catch { continue }",
+        "}",
+        "if ($rows.Count -eq 0) { exit 53 }",
+        "[Console]::Out.Write((ConvertTo-Json -InputObject @($rows) -Compress))",
+        "exit 0",
+    ])
+    try:
+        completed = _run([_system32(r"WindowsPowerShell\v1.0\powershell.exe"), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], 4)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HostedNetworkError("读取 Internet 连接共享状态超时或失败，无法确认共享关系。") from exc
+    if completed.returncode != 0:
+        raise HostedNetworkError("读取 Internet 连接共享状态失败，无法确认共享关系。")
+    try:
+        payload = json.loads(_decode_console(completed.stdout or b"").lstrip("\ufeff").strip())
+    except (ValueError, UnicodeError) as exc:
+        raise HostedNetworkError("Internet 连接共享状态返回格式异常，无法确认共享关系。") from exc
+    if isinstance(payload, dict):
+        payload = [payload]
+    if not isinstance(payload, list):
+        raise HostedNetworkError("Internet 连接共享状态返回格式异常，无法确认共享关系。")
+    result = {}
+    for row in payload:
+        if not isinstance(row, dict) or not isinstance(row.get("enabled"), bool):
+            raise HostedNetworkError("Internet 连接共享状态缺少必要字段，无法确认共享关系。")
+        sharing_type = row.get("type")
+        if isinstance(sharing_type, bool) or not isinstance(sharing_type, int):
+            raise HostedNetworkError("Internet 连接共享类型无效，无法确认共享关系。")
+        try:
+            guid = str(uuid.UUID(str(row.get("guid", "")).strip("{}")))
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise HostedNetworkError("Internet 连接共享状态包含无效网卡标识，无法确认共享关系。") from exc
+        result[guid] = {"enabled": row["enabled"], "type": sharing_type}
+    return result
 
 
 def bind_ics(public_guid: str, private_guid: str) -> None:

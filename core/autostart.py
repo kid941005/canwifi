@@ -16,7 +16,15 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
+
+from core.protected_paths import (
+    ProtectedPathError,
+    _has_reparse_point,
+    assess_directory_protection,
+    ensure_state_subdirectory,
+)
 
 try:
     import win32api
@@ -103,6 +111,39 @@ def current_target() -> AutostartTarget:
     if os.path.isfile(pythonw):
         interpreter = pythonw
     return AutostartTarget(interpreter, subprocess.list2cmdline([script]), os.path.dirname(script))
+
+
+def _validate_autostart_target(target: AutostartTarget) -> None:
+    """自启只允许启动受保护安装目录中的已安装可执行文件，且不能带参数。
+
+    源码运行的解释器、脚本、参数以及用户目录/下载目录中的 exe 都可能被
+    普通用户替换，注册为 HighestAvailable 登录任务等于持久化提权，必须拒绝。
+    """
+    if not isinstance(target, AutostartTarget):
+        raise AutostartError("自启目标无效。")
+    if not target.command or not os.path.isabs(target.command):
+        raise AutostartError("自启程序路径必须是绝对路径。")
+    if target.arguments:
+        raise AutostartError("开机自启只能直接启动受保护安装目录中的 canwifi.exe，不能附加脚本或命令行参数。")
+    command = Path(target.command)
+    if not command.is_file() or _has_reparse_point(str(command)):
+        raise AutostartError("自启程序必须是受保护安装目录中真实存在的 canwifi.exe。")
+    if command.name.casefold() != "canwifi.exe":
+        raise AutostartError("开机自启只能直接启动安装目录中的 canwifi.exe，不能指向其他程序或脚本。")
+    assessment = assess_directory_protection(command.parent)
+    if not assessment.protected:
+        raise AutostartError(
+            "不能为未受保护的位置注册管理员登录自启：程序必须安装在受保护的管理员目录（默认 C:\\Program Files\\canwifi），"
+            "且只能启动安装目录中的 canwifi.exe。请使用安装包安装后再开启自启。"
+        )
+
+
+def _autostart_xml_directory() -> str:
+    """任务 XML 只写入管理员受保护的 ProgramData 状态目录，不使用用户临时目录。"""
+    try:
+        return str(ensure_state_subdirectory("autostart"))
+    except ProtectedPathError as exc:
+        raise AutostartError(f"无法准备受保护的开机自启配置目录：{exc}") from exc
 
 
 def _tag(name: str) -> str:
@@ -315,8 +356,13 @@ def set_autostart(enabled: bool, target: Optional[AutostartTarget] = None) -> Au
             raise AutostartError("已请求关闭开机自启，但系统任务仍存在，请稍后重试。")
         return status
 
+    _validate_autostart_target(target)
     xml_text = build_task_xml(target, _current_user_name())
-    fd, path = tempfile.mkstemp(prefix="canwifi-autostart-", suffix=".xml")
+    try:
+        xml_directory = _autostart_xml_directory()
+        fd, path = tempfile.mkstemp(prefix="canwifi-autostart-", suffix=".xml", dir=xml_directory)
+    except (OSError, ProtectedPathError) as exc:
+        raise AutostartError("无法在受保护的状态目录创建开机自启任务定义，请确认以管理员身份运行。") from exc
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(xml_text.encode("utf-16"))

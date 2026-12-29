@@ -1,6 +1,7 @@
 """旧式承载网络命令封装的离线测试；不执行真实的网卡或共享变更。"""
 
 import subprocess
+import json
 import unittest
 from unittest.mock import patch
 
@@ -194,6 +195,67 @@ class HostedNetworkTests(unittest.TestCase):
         self.assertNotIn("SECRET OUTPUT", str(ctx.exception))
         with patch.object(hn, "_run", side_effect=OSError("denied")), self.assertRaisesRegex(hn.HostedNetworkError, "管理员身份"):
             hn.restart_wlan_service()
+
+    def test_read_ics_sharing_is_read_only_and_normalizes_rows(self):
+        public = "{9CF46101-75BA-4520-913D-0B935F2B9408}"
+        private = "{42F8E1FD-925F-4380-BE50-7890D0862695}"
+        rows = [
+            {"guid": public, "enabled": True, "type": 0},
+            {"guid": private, "enabled": True, "type": 1},
+        ]
+        with patch.object(hn, "_run", return_value=done(stdout=json.dumps(rows).encode("utf-8"))) as run:
+            result = hn.read_ics_sharing(("9cf46101-75ba-4520-913d-0b935f2b9408", "42f8e1fd-925f-4380-be50-7890d0862695"))
+        self.assertEqual(result, {
+            "9cf46101-75ba-4520-913d-0b935f2b9408": {"enabled": True, "type": 0},
+            "42f8e1fd-925f-4380-be50-7890d0862695": {"enabled": True, "type": 1},
+        })
+        args, kwargs = run.call_args
+        script = args[0][-1]
+        self.assertEqual(args[0][0], hn._system32(r"WindowsPowerShell\v1.0\powershell.exe"))
+        self.assertEqual(args[1], 4)
+        self.assertIn("HNetCfg.HNetShare", script)
+        self.assertIn("SharingEnabled", script)
+        self.assertIn("SharingConnectionType", script)
+        for forbidden in ("EnableSharing", "DisableSharing", "Restart-Service", "Stop-Service"):
+            self.assertNotIn(forbidden, script)
+        with patch.object(hn, "_run", return_value=done(stdout=json.dumps(rows[0]).encode("utf-8"))) as run:
+            single = hn.read_ics_sharing(("9cf46101-75ba-4520-913d-0b935f2b9408",))
+        self.assertEqual(single, {"9cf46101-75ba-4520-913d-0b935f2b9408": {"enabled": True, "type": 0}})
+        with patch.object(hn, "_run") as run:
+            self.assertEqual(hn.read_ics_sharing(()), {})
+        run.assert_not_called()
+
+    def test_read_ics_sharing_failures_are_explicit_and_never_return_empty_as_unknown(self):
+        guid = "9cf46101-75ba-4520-913d-0b935f2b9408"
+        with patch.object(hn, "_run", return_value=done(5)), self.assertRaisesRegex(hn.HostedNetworkError, "无法确认共享关系"):
+            hn.read_ics_sharing((guid,))
+        with patch.object(hn, "_run", return_value=done(53)), self.assertRaisesRegex(hn.HostedNetworkError, "无法确认共享关系"):
+            hn.read_ics_sharing((guid,))
+        for exc in (OSError("missing"), subprocess.TimeoutExpired("powershell", 4)):
+            with self.subTest(exc=type(exc).__name__), patch.object(hn, "_run", side_effect=exc), self.assertRaises(hn.HostedNetworkError):
+                hn.read_ics_sharing((guid,))
+        for stdout in (b"", b"not-json", b"{}", b"true"):
+            with self.subTest(stdout=stdout), patch.object(hn, "_run", return_value=done(stdout=stdout)), self.assertRaises(hn.HostedNetworkError):
+                hn.read_ics_sharing((guid,))
+
+    def test_read_ics_sharing_rejects_missing_or_wrong_typed_fields(self):
+        guid = "9cf46101-75ba-4520-913d-0b935f2b9408"
+        invalid_rows = [
+            {"guid": guid, "enabled": 1, "type": 0},
+            {"guid": guid, "enabled": "true", "type": 0},
+            {"guid": guid, "type": 0},
+            {"guid": guid, "enabled": True},
+            {"guid": guid, "enabled": True, "type": True},
+            {"guid": guid, "enabled": True, "type": "0"},
+            {"guid": guid, "enabled": True, "type": 0.0},
+            {"guid": "not-a-guid", "enabled": True, "type": 0},
+            {"enabled": True, "type": 0},
+            "not-an-object",
+        ]
+        for row in invalid_rows:
+            payload = json.dumps([row]).encode("utf-8")
+            with self.subTest(row=row), patch.object(hn, "_run", return_value=done(stdout=payload)), self.assertRaises(hn.HostedNetworkError):
+                hn.read_ics_sharing((guid,))
 
 
 if __name__ == "__main__":

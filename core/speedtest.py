@@ -1,4 +1,7 @@
-"""轻量网络测速：仅使用 Python 标准库，通过 Cloudflare 的公开测速端点测试当前网络。
+"""轻量网络测速：仅使用 Python 标准库。
+
+延迟和上传使用 Cloudflare 的公开测速端点；下载使用上海交大镜像站（SJTUG）
+的公开大文件，并用有界 Range 请求限制每个连接的下载量。
 
 测的是运行 canwifi 的这台电脑当前的互联网连接，而不是通过热点连接手机的无线链路。
 延迟是 HTTPS 小请求的往返耗时（中位数），不等同于 ICMP ping；结果不能代表运营商签约带宽。
@@ -16,9 +19,12 @@ from core.version import APP_VERSION
 
 SPEEDTEST_HOST = "speed.cloudflare.com"
 SPEEDTEST_SERVICE = "Cloudflare"
+DOWNLOAD_HOST = "ftp.sjtu.edu.cn"
+DOWNLOAD_SERVICE = "SJTUG"
+SPEEDTEST_SERVICES = f"{SPEEDTEST_SERVICE} / {DOWNLOAD_SERVICE}"
 USER_AGENT = f"canwifi/{APP_VERSION} (+https://github.com/kid941005/canwifi)"
 LATENCY_PATH = "/__down?bytes=1"
-DOWNLOAD_PATH = "/__down?bytes=25000000"
+DOWNLOAD_PATH = "/ubuntu/ls-lR.gz"
 UPLOAD_PATH = "/__up"
 
 LATENCY_SAMPLES = 5
@@ -58,7 +64,7 @@ class SpeedTestResult:
     latency_ms: float
     download_mbps: float
     upload_mbps: float
-    server: str = SPEEDTEST_SERVICE
+    server: str = SPEEDTEST_SERVICES
 
 
 def _megabits_per_second(byte_count, elapsed_seconds):
@@ -95,10 +101,10 @@ def _get_ssl_context():
     return _SSL_CONTEXT
 
 
-def _new_connection(timeout=SOCKET_TIMEOUT):
+def _new_connection(timeout=SOCKET_TIMEOUT, host=SPEEDTEST_HOST):
     # 不修改系统代理或证书设置；遵循 Python 标准 TLS 校验。
     return http.client.HTTPSConnection(
-        SPEEDTEST_HOST, timeout=timeout, context=_get_ssl_context()
+        host, timeout=timeout, context=_get_ssl_context()
     )
 
 
@@ -116,9 +122,9 @@ def _http_error(action, status):
     )
 
 
-def _network_error(action, exc):
+def _network_error(action, exc, host=SPEEDTEST_HOST):
     return SpeedTestError(
-        f"{action}测速失败：无法从测速服务器（{SPEEDTEST_HOST}）取得有效响应。"
+        f"{action}测速失败：无法从测速服务器（{host}）取得有效响应。"
         f"请检查电脑是否能访问互联网、代理或防火墙设置后重试。（{_format_exception(exc)}）"
     )
 
@@ -162,10 +168,33 @@ def _measure_latency(cancel_event, on_progress):
             connection.close()
 
 
-def _worker_error(action, exc):
+def _worker_error(action, exc, host=SPEEDTEST_HOST):
     if isinstance(exc, SpeedTestError):
         return str(exc)
-    return str(_network_error(action, exc))
+    return str(_network_error(action, exc, host))
+
+
+def _response_content_length(response):
+    """Return a usable Content-Length, or None when it is absent or invalid."""
+    raw = response.getheader("Content-Length")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def _download_payload_error(status, content_length, expected):
+    if content_length is None:
+        detail = "缺少有效的 Content-Length"
+    else:
+        detail = f"Content-Length={content_length}，至少需要 {expected} 字节"
+    return SpeedTestError(
+        f"下载测速失败：下载镜像（{DOWNLOAD_HOST}）返回的数据不符合预期"
+        f"（HTTP {status}，{detail}），请稍后重试。"
+    )
 
 
 class _TransferWindow:
@@ -269,32 +298,60 @@ def _download_worker(cancel_event, window, slot, errors):
     connection = None
     try:
         window.gate.wait()
+        budget = DOWNLOAD_BYTES_PER_REQUEST
         while not cancel_event.is_set() and not window.stop_event.is_set():
-            if window.expired() or window.bytes_for(slot) >= DOWNLOAD_BYTES_PER_REQUEST:
+            offset = window.bytes_for(slot)
+            if window.expired() or offset >= budget:
                 return
-            connection = _new_connection()
-            connection.request("GET", DOWNLOAD_PATH, headers=_request_headers())
+            expected = budget - offset
+            connection = _new_connection(host=DOWNLOAD_HOST)
+            # 只请求本线程尚未取得的区间：服务器按 206 返回精确的剩余字节，
+            # 不因关闭连接而继续发送大文件，也避免断线重连后重复计数。
+            headers = {
+                **_request_headers(),
+                "Range": f"bytes={offset}-{budget - 1}",
+            }
+            connection.request("GET", DOWNLOAD_PATH, headers=headers)
             response = connection.getresponse()
-            if not 200 <= response.status < 300:
-                errors[slot] = str(_http_error("下载", response.status))
+            status = response.status
+            if not 200 <= status < 300:
+                errors[slot] = str(_http_error("下载", status))
+                return
+            content_length = _response_content_length(response)
+            if status == 206:
+                # 206 必须是真实的非空分段；即使服务器返回的分段小于请求范围，
+                # 也按实际收到的字节推进偏移并在下一轮请求剩余区间。
+                valid = content_length is not None and content_length > 0
+            else:
+                # 忽略 Range 的 200 响应只允许从偏移 0 开始，且长度必须足以覆盖
+                # 本次预算；这样小的 HTML/错误页不会被当作测速数据。
+                valid = (
+                    offset == 0 and content_length is not None
+                    and content_length >= expected
+                )
+            if not valid:
+                errors[slot] = str(_download_payload_error(status, content_length, expected))
                 return
             while not cancel_event.is_set() and not window.stop_event.is_set():
                 if window.expired():
                     break
-                chunk = response.read(65536)
+                remaining = budget - window.bytes_for(slot)
+                if remaining <= 0:
+                    return
+                chunk = response.read(min(65536, remaining))
                 if not chunk:
                     break
                 if not window.add(slot, len(chunk)):
                     return
             # 正常自然完成时先保留连接，让 finally 先把完成时刻冻结，再关闭连接。
             if (cancel_event.is_set() or window.stop_event.is_set() or window.expired()
-                    or window.bytes_for(slot) >= DOWNLOAD_BYTES_PER_REQUEST):
+                    or window.bytes_for(slot) >= budget):
                 return
             connection.close()
             connection = None
     except Exception as exc:
         if not cancel_event.is_set():
-            errors[slot] = _worker_error("下载", exc)
+            errors[slot] = _worker_error("下载", exc, DOWNLOAD_HOST)
     finally:
         # Freeze completion before connection cleanup, which is not transfer time.
         window.finish(slot)

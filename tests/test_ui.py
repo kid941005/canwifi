@@ -12,10 +12,13 @@ from PyQt6.QtGui import QImage
 from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox, QSystemTrayIcon
 
 from core.autostart import AutostartStatus
-from core.hotspot import WifiAdapterInfo
+from core.hotspot import (
+    HighImpactAction, HighImpactRecoveryAuthorization, HighImpactRecoveryRequired,
+    WifiAdapterInfo,
+)
 from core.secure_store import SecretStoreError, is_protected_secret, protect_secret, unprotect_secret
 from core.version import APP_TITLE, APP_VERSION
-from gui.main_window import MainWindow
+from gui.main_window import HotspotWorker, MainWindow
 from gui.speedtest_dialog import SpeedTestDialog
 from gui.styles import MAIN_STYLE, _asset_url
 
@@ -49,6 +52,36 @@ class DummyQuitWorker(QObject):
         super().__init__()
         self.manager = manager
         self.action = action
+        self.started = False
+        self.deleted = False
+
+    def start(self):
+        self.started = True
+
+    def deleteLater(self):
+        self.deleted = True
+
+
+class DummyTaskWorker(QObject):
+    """记录启动/停止任务的信号替身；由测试显式发出线程信号。"""
+
+    succeeded = pyqtSignal()
+    failed = pyqtSignal(str)
+    recovery_required = pyqtSignal(str, str)
+    finished = pyqtSignal()
+
+    def __init__(self, manager, action, ssid="", passphrase="", adapter_id=None, band=None,
+                 ssid_24=None, custom_mac=None, recovery_authorization=None):
+        super().__init__()
+        self.manager = manager
+        self.action = action
+        self.ssid = ssid
+        self.passphrase = passphrase
+        self.adapter_id = adapter_id
+        self.band = band
+        self.ssid_24 = ssid_24
+        self.custom_mac = custom_mac
+        self.recovery_authorization = recovery_authorization
         self.started = False
         self.deleted = False
 
@@ -188,7 +221,7 @@ class MainWindowUiTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(w.status_label.text(), "运行中")
         self.assertEqual(w.status_label.property("state"), "running")
-        self.assertEqual(w.hero_title_label.text(), "正在共享网络")
+        self.assertEqual(w.hero_title_label.text(), "热点运行中")
         self.assertEqual(w.signal_artwork._tone, "running")
         self.assertEqual(w.start_button.text(), "关闭热点")
         self.assertTrue(w.start_button.isEnabled())
@@ -199,6 +232,8 @@ class MainWindowUiTests(unittest.TestCase):
         self.assertFalse(w.input_container.isEnabled())
         hint = w.adapter_hint_label
         self.assertEqual(hint.property("tone"), "running")
+        self.assertIn("已确认 Windows 共享配对；客户端连接和上网尚未验证", hint.text())
+        self.assertIn("客户端连接和上网尚未验证", w.hero_subtitle_label.text())
         for text in ("已独立扫描实测确认", "已重载网卡驱动并确认频段", "正在后台检查热点 DNS 代理…"):
             self.assertIn(text, hint.text())
         # 后台检查通过只更新提示；失败进入警告态，但热点保持运行、不自动修复。
@@ -349,8 +384,9 @@ class MainWindowUiTests(unittest.TestCase):
         self.assertEqual(w.status_label.text(), "已回退")
         self.assertEqual(w.status_label.property("state"), "warning")
         self.assertEqual(w.signal_artwork._tone, "warning")
-        self.assertEqual(w.hero_title_label.text(), "已在 2.4 GHz 上共享")
+        self.assertEqual(w.hero_title_label.text(), "已在 2.4 GHz 上运行")
         self.assertIn("已自动回退", w.hero_subtitle_label.text())
+        self.assertIn("Windows 共享配对已确认，客户端连接和上网尚未验证", w.hero_subtitle_label.text())
         self.assertEqual(w.start_button.text(), "关闭热点")
         self.assertEqual(w.start_button.property("variant"), "danger")
         hint = w.adapter_hint_label
@@ -370,7 +406,7 @@ class MainWindowUiTests(unittest.TestCase):
         w._sync_hotspot_ui()
         w._update_controls()
         self.assertEqual(w.status_label.text(), "运行中")
-        self.assertEqual(w.hero_title_label.text(), "正在共享网络")
+        self.assertEqual(w.hero_title_label.text(), "热点运行中")
         self.assertEqual(w.adapter_hint_label.property("tone"), "running")
         self.assertIn("5 GHz，已独立扫描实测确认", w.adapter_hint_label.text())
         self.assertEqual(w.adapter_hint_label.toolTip(), "")
@@ -436,6 +472,7 @@ class MainWindowUiTests(unittest.TestCase):
         message = toast.call_args.args[1]
         self.assertIn("热点已在 WLAN 2 — MediaTek USB Wi-Fi 上开启", message)
         self.assertIn("未能在扫描窗口内发现该热点信标，实际频段未独立确认", message)
+        self.assertIn("已确认热点接口绑定与 Windows 共享配对；客户端连接和上网尚未验证", message)
         self.assertNotIn("已独立扫描实测确认", message)
         start_dns.assert_called_once_with()
 
@@ -860,6 +897,116 @@ class MainWindowUiTests(unittest.TestCase):
         self.assertIn("加密服务不可用", w._settings_save_error)
         self.assertEqual(settings.value("ssid"), "Saved despite lock")
         self.assertEqual(unprotect_secret(settings.value("password")), "Previous123!")
+
+    def test_ics_repair_needs_explicit_yes_before_start_and_never_auto_resets(self):
+        w = self.window
+        w.ssid_input.setText("KID")
+        w.password_input.setText("TestPass123")
+        w.hotspot._ics_repair_pending = True
+        w.hotspot._ics_preflight_done = False
+        with patch.object(w, "_start_task", MagicMock()) as start, \
+             patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as question:
+            w.toggle_hotspot()
+            question.assert_called_once()
+            self.assertIn("单独授权", question.call_args.args[2])
+            self.assertEqual(question.call_args.args[4], QMessageBox.StandardButton.No)
+            start.assert_called_once_with("start", "KID", "TestPass123", "usb-test-guid", "auto", None, None)
+        start.reset_mock()
+        with patch.object(w, "_start_task", MagicMock()) as start, \
+             patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as question:
+            w.toggle_hotspot()
+            question.assert_called_once()
+            self.assertEqual(start.call_args.args, ("start", "KID", "TestPass123", "usb-test-guid", "auto", None, None))
+            authorization = start.call_args.kwargs["recovery_authorization"]
+            self.assertIsInstance(authorization, HighImpactRecoveryAuthorization)
+            self.assertEqual(authorization.action, HighImpactAction.RESET_SHARED_ACCESS)
+            self.assertFalse(authorization.consumed)
+
+    def test_start_task_forwards_single_authorization_and_wires_recovery_signal(self):
+        w = self.window
+        authorization = HighImpactRecoveryAuthorization(HighImpactAction.RESTART_WLAN_SERVICE)
+        with patch("gui.main_window.HotspotWorker", DummyTaskWorker):
+            w._start_task("start", "KID", "TestPass123", "usb-test-guid", "auto", None, None,
+                          recovery_authorization=authorization)
+            worker = w._worker
+            self.assertIsInstance(worker, DummyTaskWorker)
+            self.assertIs(worker.recovery_authorization, authorization)
+            self.assertTrue(worker.started)
+            self.assertTrue(w.is_processing)
+            worker.recovery_required.emit(HighImpactAction.RESTART_WLAN_SERVICE.value, "需要授权")
+            self.assertEqual(w._recovery_prompt_message, "需要授权")
+
+    def test_worker_reports_high_impact_authorization_requirement_without_failed_signal(self):
+        manager = MagicMock()
+        manager.create_hotspot.side_effect = HighImpactRecoveryRequired("需要单独授权", HighImpactAction.RESTART_WLAN_SERVICE)
+        worker = HotspotWorker(manager, "start", "KID", "TestPass123", "usb-test-guid", "auto")
+        recovered, failed = [], []
+        worker.recovery_required.connect(lambda action, message: recovered.append((action, message)))
+        worker.failed.connect(failed.append)
+        worker.run()
+        self.assertEqual(recovered, [("restart_wlan_service", "需要单独授权")])
+        self.assertEqual(failed, [])
+        manager.create_hotspot.assert_called_once_with("KID", "TestPass123", "usb-test-guid", "auto", None, None)
+
+    def test_worker_only_passes_authorization_when_explicitly_supplied(self):
+        manager = MagicMock()
+        authorization = HighImpactRecoveryAuthorization(HighImpactAction.RESET_SHARED_ACCESS)
+        worker = HotspotWorker(manager, "start", "KID", "TestPass123", "usb-test-guid", "auto", None, None,
+                               recovery_authorization=authorization)
+        worker.run()
+        manager.create_hotspot.assert_called_once_with(
+            "KID", "TestPass123", "usb-test-guid", "auto", None, None, recovery_authorization=authorization,
+        )
+
+    def test_wlan_restart_prompt_requires_yes_and_retries_with_a_fresh_one_time_authorization(self):
+        w = self.window
+        w._task_action = "start"
+        w._task_succeeded = False
+        w._recovery_prompt_message = "所选网卡没有 Wi-Fi Direct 端点"
+        w._last_start_request = {
+            "ssid": "KID", "passphrase": "TestPass123", "adapter_id": "usb-test-guid",
+            "band": "auto", "ssid_24": None, "custom_mac": None,
+        }
+        w._worker = DummyWorker()
+        with patch.object(w, "_start_task", MagicMock()) as start, \
+             patch.object(w, "refresh_adapters") as refresh, \
+             patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as question:
+            w._on_task_finished()
+            question.assert_called_once()
+            self.assertEqual(question.call_args.args[1], "需要单独授权")
+            self.assertIn("重启 Windows 无线网络服务", question.call_args.args[2])
+            self.assertIn("热点尚未启动", question.call_args.args[2])
+            self.assertEqual(question.call_args.args[4], QMessageBox.StandardButton.No)
+            start.assert_called_once()
+            self.assertEqual(start.call_args.kwargs["ssid"], "KID")
+            self.assertEqual(start.call_args.kwargs["passphrase"], "TestPass123")
+            self.assertEqual(start.call_args.kwargs["adapter_id"], "usb-test-guid")
+            authorization = start.call_args.kwargs["recovery_authorization"]
+            self.assertEqual(authorization.action, HighImpactAction.RESTART_WLAN_SERVICE)
+            self.assertFalse(authorization.consumed)
+            refresh.assert_not_called()
+            self.assertIsNone(w._recovery_prompt_message)
+            self.assertIsNone(w._last_start_request)
+
+    def test_declining_wlan_restart_reports_original_failure_and_does_not_retry(self):
+        w = self.window
+        w._task_action = "start"
+        w._task_succeeded = False
+        w._recovery_prompt_message = "所选网卡没有 Wi-Fi Direct 端点"
+        w._last_start_request = {
+            "ssid": "KID", "passphrase": "TestPass123", "adapter_id": "usb-test-guid",
+            "band": "auto", "ssid_24": None, "custom_mac": None,
+        }
+        w._worker = DummyWorker()
+        with patch.object(w, "_start_task") as start, \
+             patch.object(w, "_on_task_failed") as failed, \
+             patch.object(w, "refresh_adapters") as refresh, \
+             patch("gui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as question:
+            w._on_task_finished()
+            question.assert_called_once()
+            start.assert_not_called()
+            failed.assert_called_once_with("所选网卡没有 Wi-Fi Direct 端点")
+            refresh.assert_called_once_with(silent=True)
 
     def test_quit_running_hotspot_runs_stop_in_background_then_exits(self):
         w = self.window

@@ -1,10 +1,12 @@
 """开机自启的任务定义、状态解析和 schtasks 调用测试（全部使用假命令，不改系统）。"""
 
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from core import autostart
@@ -171,6 +173,16 @@ class TaskDefinitionTests(unittest.TestCase):
 
 
 class SchtasksOperationTests(unittest.TestCase):
+    def setUp(self):
+        self.xml_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.xml_dir.cleanup)
+        xml_dir_patch = patch.object(autostart, "_autostart_xml_directory", return_value=self.xml_dir.name)
+        xml_dir_patch.start()
+        self.addCleanup(xml_dir_patch.stop)
+        target_patch = patch.object(autostart, "_validate_autostart_target", return_value=None)
+        target_patch.start()
+        self.addCleanup(target_patch.stop)
+
     @patch.object(autostart, "TASK_NAME", "LiteWifi Autostart UnitTest")
     def test_missing_task_is_reported_as_not_installed(self):
         fake = FakeTaskScheduler(
@@ -212,6 +224,7 @@ class SchtasksOperationTests(unittest.TestCase):
                 self.assertEqual(args[1:5], ["/TN", autostart.TASK_NAME, "/XML", args[4]])
                 self.assertEqual(args[5:], ["/F"])
                 seen_path = args[4]
+                self.assertEqual(os.path.dirname(seen_path), self.xml_dir.name, "任务 XML 只能写入受保护的状态目录")
                 with open(seen_path, "rb") as output:
                     content = output.read()
                 self.assertTrue(content.startswith((b"\xff\xfe", b"\xfe\xff")), "任务 XML 必须是带 BOM 的 UTF-16")
@@ -419,6 +432,75 @@ class SchtasksOperationTests(unittest.TestCase):
             with self.assertRaises(AutostartError) as caught:
                 autostart.get_autostart_status(TARGET)
         self.assertIn("找不到 Windows 任务计划程序", str(caught.exception))
+
+
+class AutostartTargetSecurityTests(unittest.TestCase):
+    def _target(self, arguments=""):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        executable = os.path.join(directory, "canwifi.exe")
+        with open(executable, "wb") as stream:
+            stream.write(b"MZ")
+        return AutostartTarget(executable, arguments, directory), directory
+
+    def test_only_argument_free_executable_in_protected_directory_is_accepted(self):
+        target, directory = self._target()
+        with patch.object(autostart, "assess_directory_protection", return_value=SimpleNamespace(protected=True)) as assess:
+            autostart._validate_autostart_target(target)
+        assess.assert_called_once()
+        self.assertEqual(os.path.normcase(str(assess.call_args.args[0])), os.path.normcase(directory))
+
+    def test_unprotected_directory_is_rejected_before_registration(self):
+        target, _ = self._target()
+        with patch.object(autostart, "assess_directory_protection", return_value=SimpleNamespace(protected=False)), \
+             patch.object(autostart, "_run") as run, \
+             patch.object(autostart, "_current_user_name", return_value=USER):
+            with self.assertRaises(AutostartError) as caught:
+                autostart.set_autostart(True, target)
+        self.assertIn("未受保护", str(caught.exception))
+        run.assert_not_called()
+
+    def test_arguments_are_rejected_so_no_writable_script_can_be_scheduled(self):
+        target, _ = self._target(arguments=r'"D:\writable\main.py"')
+        with patch.object(autostart, "assess_directory_protection") as assess:
+            with self.assertRaises(AutostartError) as caught:
+                autostart._validate_autostart_target(target)
+        self.assertIn("不能附加脚本或命令行参数", str(caught.exception))
+        assess.assert_not_called()
+
+    def test_relative_missing_or_reparse_target_is_rejected(self):
+        with self.assertRaises(AutostartError):
+            autostart._validate_autostart_target(AutostartTarget("canwifi.exe", "", ""))
+        with tempfile.TemporaryDirectory() as directory:
+            missing = AutostartTarget(os.path.join(directory, "missing.exe"), "", directory)
+            with self.assertRaises(AutostartError):
+                autostart._validate_autostart_target(missing)
+            existing = os.path.join(directory, "canwifi.exe")
+            with open(existing, "wb") as stream:
+                stream.write(b"MZ")
+            with patch.object(autostart, "_has_reparse_point", return_value=True), \
+                 patch.object(autostart, "assess_directory_protection", return_value=SimpleNamespace(protected=True)):
+                with self.assertRaises(AutostartError):
+                    autostart._validate_autostart_target(AutostartTarget(existing, "", directory))
+
+    def test_other_executable_name_is_rejected_even_in_protected_directory(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        other = os.path.join(directory, "other-tool.exe")
+        with open(other, "wb") as stream:
+            stream.write(b"MZ")
+        with patch.object(autostart, "assess_directory_protection", return_value=SimpleNamespace(protected=True)):
+            with self.assertRaises(AutostartError) as caught:
+                autostart._validate_autostart_target(AutostartTarget(other, "", directory))
+        self.assertIn("只能直接启动安装目录中的 canwifi.exe", str(caught.exception))
+
+    def test_xml_directory_maps_protection_failure_to_autostart_error(self):
+        from core.protected_paths import ProtectedPathError
+
+        with patch.object(autostart, "ensure_state_subdirectory", side_effect=ProtectedPathError("拒绝不安全目录")):
+            with self.assertRaises(AutostartError) as caught:
+                autostart._autostart_xml_directory()
+        self.assertIn("拒绝不安全目录", str(caught.exception))
 
 
 class CurrentTargetTests(unittest.TestCase):

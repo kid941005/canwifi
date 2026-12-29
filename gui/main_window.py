@@ -8,7 +8,10 @@ import os
 import sys
 import threading
 import time
-from core.hotspot import HotspotManager, HotspotError, normalize_mac_address
+from core.hotspot import (
+    HighImpactAction, HighImpactRecoveryAuthorization, HighImpactRecoveryRequired,
+    HotspotError, HotspotManager, normalize_mac_address,
+)
 from core import autostart
 from core.secure_store import SecretStoreError, is_protected_secret, protect_secret, unprotect_secret
 from core.version import APP_TITLE, APP_VERSION
@@ -23,8 +26,9 @@ class HotspotWorker(QThread):
 
     succeeded = pyqtSignal()
     failed = pyqtSignal(str)
+    recovery_required = pyqtSignal(str, str)
 
-    def __init__(self, manager, action, ssid="", passphrase="", adapter_id=None, band=None, ssid_24=None, custom_mac=None):
+    def __init__(self, manager, action, ssid="", passphrase="", adapter_id=None, band=None, ssid_24=None, custom_mac=None, recovery_authorization=None):
         super().__init__()
         self.manager = manager
         self.action = action
@@ -34,13 +38,26 @@ class HotspotWorker(QThread):
         self.band = band
         self.ssid_24 = ssid_24
         self.custom_mac = custom_mac
+        self.recovery_authorization = recovery_authorization
 
     def run(self):
         try:
             if self.action == "start":
-                self.manager.create_hotspot(self.ssid, self.passphrase, self.adapter_id, self.band, self.ssid_24, self.custom_mac)
+                if self.recovery_authorization is None:
+                    self.manager.create_hotspot(self.ssid, self.passphrase, self.adapter_id, self.band, self.ssid_24, self.custom_mac)
+                else:
+                    self.manager.create_hotspot(
+                        self.ssid, self.passphrase, self.adapter_id, self.band, self.ssid_24, self.custom_mac,
+                        recovery_authorization=self.recovery_authorization,
+                    )
             else:
                 self.manager.stop_hotspot()
+        except HighImpactRecoveryRequired as exc:
+            action = getattr(exc, "action", None)
+            if action is None:
+                self.failed.emit(str(exc) or exc.__class__.__name__)
+            else:
+                self.recovery_required.emit(action.value, str(exc) or exc.__class__.__name__)
         except Exception as exc:
             self.failed.emit(str(exc) or exc.__class__.__name__)
         else:
@@ -160,6 +177,8 @@ class MainWindow(QMainWindow):
         self._worker = None
         self._task_action = None
         self._task_succeeded = False
+        self._last_start_request = None
+        self._recovery_prompt_message = None
         self._dns_probe_workers = set()
         self._dns_probe_generation = 0
         self._dns_check_state = "idle"
@@ -472,16 +491,42 @@ class MainWindow(QMainWindow):
                     return
                 # 在界面里显示规范化地址；后端仍会再次校验。
                 self.mac_input.setText(custom_mac)
-            self._start_task("start", ssid, passphrase, adapter.id, self.band_combo.currentData() or "auto", ssid_24, custom_mac)
+            recovery_authorization = None
+            if (getattr(adapter, "legacy_only", False) is not True
+                    and getattr(self.hotspot, "_ics_repair_pending", False) is True
+                    and getattr(self.hotspot, "_ics_preflight_done", False) is False):
+                answer = QMessageBox.question(
+                    self, "需要单独授权",
+                    "上次后台 DNS 检查未通过。本次启动前可以重置一次 Windows 互联网连接共享（ICS）服务，"
+                    "但这可能短暂影响本机已有的共享连接，需要你单独授权。\n\n"
+                    "是否授权本次仅重置一次？选择“否”仍会尝试启动热点，但不会重置共享服务。",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    recovery_authorization = HighImpactRecoveryAuthorization(HighImpactAction.RESET_SHARED_ACCESS)
+            if recovery_authorization is None:
+                self._start_task("start", ssid, passphrase, adapter.id, self.band_combo.currentData() or "auto", ssid_24, custom_mac)
+            else:
+                self._start_task("start", ssid, passphrase, adapter.id, self.band_combo.currentData() or "auto", ssid_24, custom_mac,
+                                 recovery_authorization=recovery_authorization)
         else:
             self._start_task("stop")
 
-    def _start_task(self, action, ssid=None, passphrase=None, adapter_id=None, band=None, ssid_24=None, custom_mac=None):
+    def _start_task(self, action, ssid=None, passphrase=None, adapter_id=None, band=None, ssid_24=None, custom_mac=None, recovery_authorization=None):
         # 开始新的启停操作时，旧热点上的后台 DNS 结果立即失效；不阻塞用户操作。
         self._invalidate_dns_probe()
         self.is_processing = True
         self._task_action = action
         self._task_succeeded = False
+        if action == "start":
+            self._last_start_request = {
+                "ssid": ssid, "passphrase": passphrase, "adapter_id": adapter_id, "band": band,
+                "ssid_24": ssid_24, "custom_mac": custom_mac,
+            }
+            self._recovery_prompt_message = None
+        else:
+            self._last_start_request = None
         if action == "start":
             self._close_retry_needed = False
             self._stopping_custom_mac = False
@@ -503,9 +548,16 @@ class MainWindow(QMainWindow):
             self._set_status_display("busy", "正在停止", "正在关闭热点", "等待 Windows 释放承载网络，请稍候。")
         self._update_controls()
 
-        worker = HotspotWorker(self.hotspot, action, ssid or "", passphrase or "", adapter_id, band, ssid_24, custom_mac)
+        if recovery_authorization is None:
+            worker = HotspotWorker(self.hotspot, action, ssid or "", passphrase or "", adapter_id, band, ssid_24, custom_mac)
+        else:
+            worker = HotspotWorker(self.hotspot, action, ssid or "", passphrase or "", adapter_id, band, ssid_24, custom_mac,
+                                   recovery_authorization=recovery_authorization)
         worker.succeeded.connect(self._on_task_succeeded)
         worker.failed.connect(self._on_task_failed)
+        recovery_signal = getattr(worker, "recovery_required", None)
+        if recovery_signal is not None:
+            recovery_signal.connect(self._on_recovery_required)
         worker.finished.connect(self._on_task_finished)
         self._worker = worker
         worker.start()
@@ -543,13 +595,16 @@ class MainWindow(QMainWindow):
                     and getattr(self.hotspot, "effective_band", None) in ("2.4", "5")):
                 message += "\n热点已由所选网卡承载；但另一张 Wi-Fi 网卡未能在扫描窗口内发现该热点信标，实际频段未独立确认。"
             if getattr(self.hotspot, "legacy_mode", False):
-                message += "\n此网卡使用 Windows 旧式承载网络（仅 2.4 GHz）；上行 Wi-Fi 已恢复并启用共享。"
+                message += "\n此网卡使用 Windows 旧式承载网络（仅 2.4 GHz）；上行 Wi-Fi 已恢复，Windows 共享配对已确认；客户端连接和上网尚未验证。"
+            else:
+                message += "\n已确认热点接口绑定与 Windows 共享配对；客户端连接和上网尚未验证。"
             self.tray_icon.showMessage(
                 "WiFi热点已开启", message,
                 QSystemTrayIcon.MessageIcon.Information,
                 6500
             )
-            # 到这里热点已经可用。DNS 检查与启动彻底解耦，不阻塞按钮/窗口，
+            # 到这里只表示后端启动核验通过（绑定、共享配对；固定频段还有实测），
+            # 不等于客户端已经连接或能上网。DNS 检查只作后台诊断，不阻塞界面；
             # 失败也只提示，不自动停热点、不重载网卡、不重置共享服务。
             self._start_dns_probe()
         else:
@@ -573,6 +628,12 @@ class MainWindow(QMainWindow):
         self._sync_hotspot_ui(failed=not self.hotspot.is_running)
         QMessageBox.warning(self, "热点操作失败", message or "未知错误")
 
+    def _on_recovery_required(self, action, message):
+        """后台线程只上报需要授权的动作；对话框和重试只在主线程处理。"""
+        if self._task_action != "start" or action != HighImpactAction.RESTART_WLAN_SERVICE.value:
+            return
+        self._recovery_prompt_message = message
+
     def _on_task_finished(self):
         action = self._task_action
         succeeded = self._task_succeeded
@@ -582,6 +643,27 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
         self.is_processing = False
         self._task_action = None
+        if not succeeded and action == "start" and self._recovery_prompt_message:
+            message = self._recovery_prompt_message
+            self._recovery_prompt_message = None
+            request = self._last_start_request or {}
+            self._last_start_request = None
+            answer = QMessageBox.question(
+                self, "需要单独授权",
+                message + "\n\n重启 Windows 无线网络服务会短暂断开当前 Wi-Fi（热点尚未启动），需要你单独授权。"
+                "是否授权本次仅重启一次？选择“否”将取消本次启动。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                authorization = HighImpactRecoveryAuthorization(HighImpactAction.RESTART_WLAN_SERVICE)
+                self._start_task("start", recovery_authorization=authorization, **request)
+                return
+            self._on_task_failed(message)
+            self.refresh_adapters(silent=True)
+            return
+        self._recovery_prompt_message = None
+        self._last_start_request = None
         # 停止后或失败后刷新网卡；启动成功时保持当前选择不变。
         if not succeeded or action == "stop":
             self.refresh_adapters(silent=True)
@@ -634,7 +716,7 @@ class MainWindow(QMainWindow):
         if not ok and not was_failed:
             self.tray_icon.showMessage(
                 "热点 DNS 检查未通过",
-                "热点仍在运行，但网关 DNS 代理未返回解析结果，连接设备可能无法打开网页。后台会继续只读复查；也可关闭热点后重试，下次启动前会尝试重置 Windows 共享服务。",
+                "热点仍在运行，但网关 DNS 代理未返回解析结果，连接设备可能无法打开网页。后台会继续只读复查；也可关闭热点后重试。下次启动前会询问是否授权重置 Windows 共享服务，不会自动重置。",
                 QSystemTrayIcon.MessageIcon.Warning,
                 7000
             )
@@ -983,16 +1065,16 @@ class MainWindow(QMainWindow):
             state = f"热点在 {selected.display_name} 上运行" if selected is not None else "热点正在运行"
             fallback_from = getattr(self.hotspot, "fallback_from", None)
             if fallback_from:
-                hint = "5 GHz 启动未成功，已自动回退。" + state + (f"（{band_text}）" if band_text else "") + "，共享当前网络。"
+                hint = "5 GHz 启动未成功，已自动回退。" + state + (f"（{band_text}）" if band_text else "") + "，已确认 Windows 共享配对；客户端连接和上网尚未验证。"
                 reason = (getattr(self.hotspot, "fallback_reason", "") or "").strip()
                 tooltip = f"5 GHz 尝试失败的原因：\n{reason}" if reason else "已从 5 GHz 自动回退到 2.4 GHz。"
                 tone = "warning"
             elif getattr(self.hotspot, "legacy_mode", False):
-                hint = "此网卡使用 Windows 旧式承载网络（仅 2.4 GHz）。" + state + "，上行 Wi-Fi 已恢复并共享互联网。"
+                hint = "此网卡使用 Windows 旧式承载网络（仅 2.4 GHz）。" + state + "，上行 Wi-Fi 已恢复，Windows 共享配对已确认；客户端连接和上网尚未验证。"
                 tooltip = "旧式承载网络会先临时停用其他 Wi-Fi 网卡，启动虚拟承载网卡后恢复原 Wi-Fi 并启用 Internet 连接共享。"
                 tone = "running"
             else:
-                hint = state + (f"（{band_text}）" if band_text else "") + "，共享当前网络。"
+                hint = state + (f"（{band_text}）" if band_text else "") + "，已确认 Windows 共享配对；客户端连接和上网尚未验证。"
                 tooltip = ""
                 tone = "running"
             if self.hotspot.driver_mode_changed and getattr(self.hotspot, "actual_band", None):
@@ -1014,7 +1096,7 @@ class MainWindow(QMainWindow):
                 elif self._dns_check_state == "ok":
                     hint += " DNS 代理检查通过。"
                 elif self._dns_check_state == "failed":
-                    hint += " DNS 代理检查未通过：热点已开启，但网关未能返回解析结果，连接设备可能无法打开网页。后台将继续只读复查；请关闭热点后重试；下次启动前会尝试重置 Windows 共享服务。"
+                    hint += " DNS 代理检查未通过：热点已开启，但网关未能返回解析结果，连接设备可能无法打开网页。后台将继续只读复查；请关闭热点后重试；下次启动前会询问是否授权重置 Windows 共享服务，不会自动重置。"
                     tone = "warning"
                     note = "启动已完成；首轮后台只读检查未得到网关 DNS 的解析结果。热点没有自动关闭，也没有改动网卡或共享服务，随后会定时只读复查。"
                     tooltip = (tooltip + "\n" + note) if tooltip else note
@@ -1128,18 +1210,18 @@ class MainWindow(QMainWindow):
                     )
             elif getattr(self.hotspot, "fallback_from", None):
                 actual = {"5": "5 GHz", "2.4": "2.4 GHz"}.get(getattr(self.hotspot, "actual_band", None), "2.4 GHz")
-                subtitle = "5 GHz 启动未成功，已自动回退；热点正在运行，可最小化到系统托盘。"
+                subtitle = "5 GHz 启动未成功，已自动回退；Windows 共享配对已确认，客户端连接和上网尚未验证，可最小化到系统托盘。"
                 if getattr(self.hotspot, "custom_mac", None) and getattr(self.hotspot, "actual_bssid", None):
                     subtitle = f"5 GHz 未成功，已回退；实测 BSSID：{self.hotspot.actual_bssid}。"
-                self._set_status_display("warning", "已回退", f"已在 {actual} 上共享", subtitle)
+                self._set_status_display("warning", "已回退", f"已在 {actual} 上运行", subtitle)
             elif getattr(self.hotspot, "legacy_mode", False):
-                subtitle = "旧式承载网络已开启；上行 Wi-Fi 已恢复并共享互联网，可最小化到系统托盘。"
-                self._set_status_display("running", "运行中", "已在 2.4 GHz 上共享", subtitle)
+                subtitle = "旧式承载网络已开启；Windows 共享配对已确认，客户端连接和上网尚未验证，可最小化到系统托盘。"
+                self._set_status_display("running", "运行中", "热点已在 2.4 GHz 上运行", subtitle)
             else:
-                subtitle = "热点已开启；可最小化到系统托盘，网络会继续共享。"
+                subtitle = "接口绑定与 Windows 共享配对已确认；客户端连接和上网尚未验证，可最小化到系统托盘。"
                 if getattr(self.hotspot, "custom_mac", None) and getattr(self.hotspot, "actual_bssid", None):
-                    subtitle = f"实测 BSSID：{self.hotspot.actual_bssid}；可最小化到系统托盘。"
-                self._set_status_display("running", "运行中", "正在共享网络", subtitle)
+                    subtitle = f"实测 BSSID：{self.hotspot.actual_bssid}；Windows 共享配对已确认，客户端连接和上网尚未验证，可最小化到系统托盘。"
+                self._set_status_display("running", "运行中", "热点运行中", subtitle)
         else:
             self.start_button.setText("开启热点")
             _set_dynamic_property(self.start_button, "variant", "primary")

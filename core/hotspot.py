@@ -24,8 +24,9 @@ from enum import Enum
 from types import SimpleNamespace
 from typing import Optional
 
-from core import hosted_network
+from core import hosted_network, recovery
 from core.netprobe import query_net_adapters as _query_native_net_adapters
+from core.protected_paths import ProtectedPathError, ensure_state_subdirectory
 from core.version import APP_VERSION
 
 try:
@@ -39,6 +40,11 @@ _CONFIGURE_TIMEOUT = 20.0
 _START_TIMEOUT = 30.0
 _STOP_TIMEOUT = 30.0
 _STATE_TIMEOUT = 10.0
+
+# 旧式承载网络兼容路径默认停用：它仍使用 netsh 命令行传递明文密钥，并在
+# bind_ics 中覆盖已有共享。类型化 wlanapi 迁移与不覆盖既有共享完成前，
+# 只允许在隔离的离线测试中显式打开；正式产品绝不进入该路径。
+_LEGACY_HOSTED_NETWORK_ENABLED = False
 
 _CAPABILITY_MESSAGES = {
     "DISABLED_BY_GROUP_POLICY": "系统组策略禁用了移动热点",
@@ -103,14 +109,17 @@ _NET_CLASS_KEY = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bf
 _DRIVER_RESTART_TIMEOUT = 25.0
 _WFD_RECOVERY_TIMEOUT = 15.0
 _BAND_LABELS = {"2.4": "2.4 GHz", "5": "5 GHz", "6": "6 GHz"}
-# 信标扫描只是第二张网卡的旁路证据，不参与 WinRT 启动/绑定判定。超过窗口
-# 未扫到信标时不据此销毁已绑定的热点；缩短等待，避免把扫描漏报放大成十几秒卡顿。
+# 信标扫描是独立频段证据：显式固定频段必须实测匹配；仅“自动/保留原设置”
+# 允许未实测但只能报告“未确认”，不能宣称实际频段。
 _BAND_SCAN_TIMEOUT = 8.0
 
 # 启动后的 WFD 接口状态可能比 WinRT 返回稍晚更新；看到其他卡的活动 WFD 时
 # 给一个短确认窗口，避免把尚未刷新的状态误报为错绑，同时远早于 8 秒信标扫描。
 _HOTSPOT_BINDING_WAIT_TIMEOUT = 2.0
 _HOTSPOT_BINDING_POLL_INTERVAL = 0.15
+# 共享关系只读确认：WinRT 报 ON 不代表 ICS 已将上行和热点端点配对。
+_SHARE_CONFIRM_TIMEOUT = 2.5
+_SHARE_CONFIRM_POLL_INTERVAL = 0.2
 
 # Windows 移动热点（ICS）的固定网关也是其内置 DNS 代理的地址。
 _ICS_GATEWAY = "192.168.137.1"
@@ -203,6 +212,55 @@ class DriverRepairLimitExceeded(HotspotError):
     """本次启动的受控自动驱动修复次数已用尽。"""
 
 
+class ExternalHotspotConflict(HotspotError):
+    """检测到不属于本管理器的高活动热点或虚拟接口，禁止接管。"""
+
+
+class HighImpactRecoveryRequired(HotspotError):
+    """缺少高影响恢复所需的单次明确授权，或授权动作不匹配/已使用。"""
+
+    def __init__(self, message: str, action: Optional[HighImpactAction] = None):
+        super().__init__(message)
+        self.action = action
+
+
+class HighImpactAction(str, Enum):
+    """需要与普通启动分离、单独获得用户授权的系统级恢复动作。"""
+
+    RESTART_WLAN_SERVICE = "restart_wlan_service"
+    RESET_SHARED_ACCESS = "reset_shared_access"
+
+
+class HighImpactRecoveryAuthorization:
+    """一次性高影响恢复授权；必须由用户在启动之外明确作出，不能由适配器代授。"""
+
+    def __init__(self, action: HighImpactAction):
+        if not isinstance(action, HighImpactAction):
+            raise ValueError("不支持的高影响恢复授权动作")
+        self.action = action
+        self._consumed = False
+
+    @property
+    def consumed(self) -> bool:
+        return self._consumed
+
+    def ensure_available(self, action: HighImpactAction) -> None:
+        if action is not self.action:
+            raise HighImpactRecoveryRequired(
+                "这次高影响恢复授权与需要执行的动作不匹配，已拒绝执行；请重新明确授权对应动作。",
+                action,
+            )
+        if self._consumed:
+            raise HighImpactRecoveryRequired(
+                "这次高影响恢复授权已经使用过，不能再次执行；如仍需恢复，请重新明确授权。",
+                action,
+            )
+
+    def consume(self, action: HighImpactAction) -> None:
+        self.ensure_available(action)
+        self._consumed = True
+
+
 @dataclass
 class DriverRepairBudget:
     """一次完整启动最多允许的自动驱动修复次数；写入与重载都先消耗额度。"""
@@ -268,6 +326,8 @@ class DriverBandPolicy:
     changed: bool = False
     previous_mode: Optional[int] = None
     applied_mode: Optional[int] = None
+    # 持久恢复记录标识；不参与策略值比较，仅用于本次启动成功核验后解决记录。
+    recovery_id: Optional[str] = field(default=None, compare=False)
 
 
 class HotspotLifecycleState(str, Enum):
@@ -288,6 +348,14 @@ class HotspotLifecycle:
     active: bool
     cleanup_pending: bool
     cleanup_after_start_timeout: bool
+
+
+class VerificationState(str, Enum):
+    """绑定、共享和频段三项独立事实；未知或未实测绝不等同于确认。"""
+
+    CONFIRMED = "confirmed"
+    UNCONFIRMED = "unconfirmed"
+    FAILED = "failed"
 
 
 _LIFECYCLE_TRANSITIONS = {
@@ -787,32 +855,54 @@ def _active_wifi_direct_adapters(entries: object) -> list:
     return active
 
 
-def _check_active_hotspot_binding(adapter_guid: str, adapters: Optional[dict] = None) -> None:
+def _reject_external_hotspot(entries: object) -> None:
+    """已有活动的 WFD 接口或旧式承载时直接报告冲突，不停止、不接管。"""
+    if not isinstance(entries, dict) or not entries:
+        raise HotspotError(
+            "无法读取网络适配器状态，不能确认是否已有热点正在运行，已停止启动；请稍后重试。"
+        )
+    active_wfd = _active_wifi_direct_adapters(entries)
+    hosted_guid = _hosted_virtual_adapter_guid(entries)
+    if not active_wfd and hosted_guid is None:
+        return
+    raise ExternalHotspotConflict(
+        "检测到已有热点正在运行（活动的 Wi-Fi Direct 接口或旧式承载网络）。"
+        "为避免接管其他程序或 Windows 设置的热点，canwifi 不会停止、重启或覆盖它。"
+        "请先手动关闭已有热点，确认无线网络恢复后再重试。"
+    )
+
+
+def _check_active_hotspot_binding(adapter_guid: str, adapters: Optional[dict] = None) -> str:
     """确认正在承载热点的 Wi-Fi Direct 虚拟接口属于所选的物理 Wi-Fi 网卡。
 
     有些 Windows/Realtek 驱动组合会让 WinRT 的 StartTethering 返回成功，但实际
     把热点建到另一张无线网卡的 WFD 虚拟接口上。此时另一张卡作为独立扫描器无法
     收到自己发射的信标，最终只会误报“15 秒内没有扫描到”；必须在扫描前识别。
-    仅在系统给出了确定的父设备关系、且没有任何活动 WFD 属于所选卡时拒绝。
-    查询失败、看不到活动 WFD 或父设备关系不完整时保持保守，不制造新的误报。
+    只有系统明确报告属于所选物理网卡的活动 WFD 才算确认绑定。查询失败、
+    看不到活动 WFD 或父设备关系不完整都表示无法确认，绝不当作成功。
     """
     entries = _query_net_adapters() if adapters is None else adapters
     if not isinstance(entries, dict) or not entries:
-        return
+        raise HotspotError("无法确认热点实际绑定：无法读取当前网络适配器状态。")
     chosen = entries.get(_canonical_guid(adapter_guid))
     if not isinstance(chosen, dict):
-        return
+        raise HotspotError("无法确认热点实际绑定：系统未报告所选热点网卡。")
     chosen_pnp = _canonical_pnp_device_id(chosen.get("pnp_device_id"))
     if not chosen_pnp:
-        return
+        raise HotspotError("无法确认热点实际绑定：系统未提供所选网卡的父设备信息。")
     active = _active_wifi_direct_adapters(entries)
     if not active:
-        return
-    if any(parent == chosen_pnp for _, parent in active):
-        return
+        raise HotspotError("无法确认热点实际绑定：系统未报告活动的 Wi-Fi Direct 热点接口。")
+    own_guid = next((
+        str(guid) for guid, info in entries.items()
+        if isinstance(info, dict) and _is_wifi_direct_adapter(info)
+        and str(info.get("status") or "").strip().casefold() == "up"
+        and _canonical_pnp_device_id(info.get("parent_device_id")) == chosen_pnp
+    ), None)
+    if own_guid is not None:
+        return own_guid
     if any(not parent for _, parent in active):
-        # 有活动 WFD，但系统没有给出完整父设备关系；不能据此断言绑到了另一张卡。
-        return
+        raise HotspotError("无法确认热点实际绑定：活动的 Wi-Fi Direct 接口缺少父设备信息。")
     physical = [
         info for info in entries.values()
         if isinstance(info, dict) and not _is_wifi_direct_adapter(info)
@@ -837,34 +927,26 @@ def _check_active_hotspot_binding(adapter_guid: str, adapters: Optional[dict] = 
     )
 
 
-def _wait_for_active_hotspot_binding(adapter_guid: str, timeout: Optional[float] = None) -> None:
+def _wait_for_active_hotspot_binding(adapter_guid: str, timeout: Optional[float] = None) -> str:
     """等待 WFD 状态更新后，再判断热点实际绑定到了哪张物理网卡。
 
-    WinRT 返回成功时，Get-NetAdapter 的 WFD 状态可能还未刷新。看到其他卡的
-    WFD 先不立刻报错：在确认窗口内继续轮询，如果所选卡的 WFD 变为 Up 则放行；
-    只有其他卡的活动 WFD 一直持续到超时才抛出归属错误。完全看不到活动 WFD
-    或父设备关系不完整时保持保守并返回，让后续 DNS/信标检查按原逻辑处理。
+    WinRT 返回成功时，WFD 状态可能还未刷新，因此在确认窗口内轮询；只有所选卡
+    的 WFD 明确为 Up 才放行。持续错绑抛归属错误，其他无法确认的情况超时抛错。
     """
     wait = _HOTSPOT_BINDING_WAIT_TIMEOUT if timeout is None else timeout
     deadline = time.monotonic() + max(0.0, float(wait))
     pending_error = None
     while True:
         adapters = _query_net_adapters()
-        active = _active_wifi_direct_adapters(adapters)
-        if active:
-            try:
-                _check_active_hotspot_binding(adapter_guid, adapters)
-            except _HotspotAdapterBindingError as exc:
-                pending_error = exc
-            else:
-                return
-        else:
-            pending_error = None
+        try:
+            return _check_active_hotspot_binding(adapter_guid, adapters)
+        except HotspotError as exc:
+            pending_error = exc
         now = time.monotonic()
         if now >= deadline:
-            if pending_error is not None:
-                raise pending_error
-            return
+            raise pending_error if pending_error is not None else HotspotError(
+                "无法确认热点实际绑定：确认窗口内未收到所选网卡的活动 Wi-Fi Direct 接口。"
+            )
         time.sleep(min(_HOTSPOT_BINDING_POLL_INTERVAL, max(0.0, deadline - now)))
 
 
@@ -998,6 +1080,67 @@ def _delete_network_address_value(subkey: str) -> None:
             pass
 
 
+def _recovery_records_path() -> str:
+    """恢复记录与遥测分离，只保存在管理员受保护的 ProgramData 状态目录。
+
+    普通用户可写的本地应用数据目录里的恢复记录可被篡改或替换，高权限
+    进程不能据此改写驱动注册表；目录无法创建或未通过保护校验时直接拒绝。
+    """
+    try:
+        directory = ensure_state_subdirectory("recovery")
+    except ProtectedPathError as exc:
+        raise recovery.RecoveryRecordError(str(exc)) from exc
+    return os.path.join(str(directory), "records.json")
+
+
+def _persist_recovery_record(record: recovery.RecoveryRecord) -> recovery.RecoveryRecord:
+    """在修改任何持久驱动设置前落盘并回读；失败则不允许继续修改。"""
+    try:
+        recovery.RecoveryRecordStore(_recovery_records_path()).upsert(record)
+    except recovery.RecoveryRecordError as exc:
+        raise HotspotError(
+            "无法在修改网卡驱动参数前安全保存恢复记录，未修改驱动。"
+            "请检查受保护的公共应用数据目录写入权限，或恢复记录文件是否损坏后重试。"
+        ) from exc
+    return record
+
+
+def _resolve_recovery_record(record_id: str) -> bool:
+    """删除已恢复或已被成功启动接受的一条记录；失败时保留记录供下次核对。"""
+    try:
+        return recovery.RecoveryRecordStore(_recovery_records_path()).remove(record_id)
+    except recovery.RecoveryRecordError:
+        return False
+
+
+def _resolve_recovery_records(record_ids) -> bool:
+    resolved = True
+    for record_id in dict.fromkeys(record_ids):
+        if record_id and not _resolve_recovery_record(record_id):
+            resolved = False
+    return resolved
+
+
+def _resolve_recovery_target(kind: str, adapter_guid: str, registry_subkey: str) -> bool:
+    try:
+        recovery.RecoveryRecordStore(_recovery_records_path()).remove_matching(
+            kind=kind, adapter_guid=adapter_guid, registry_subkey=registry_subkey
+        )
+        return True
+    except recovery.RecoveryRecordError:
+        return False
+
+
+def _load_pending_recovery_records() -> tuple:
+    try:
+        return recovery.RecoveryRecordStore(_recovery_records_path()).load()
+    except recovery.RecoveryRecordError as exc:
+        raise HotspotError(
+            "无法读取未完成的驱动恢复记录，为避免覆盖或丢失恢复信息，已停止启动。"
+            "请检查受保护的公共应用数据目录的写入权限，或记录文件是否损坏。"
+        ) from exc
+
+
 def _prepare_driver_mac(adapter_guid: str, mac_address: str) -> _AdapterMacBackup:
     """把自定义物理 MAC 写入所选网卡的 NetworkAddress 并重载驱动。
 
@@ -1010,6 +1153,24 @@ def _prepare_driver_mac(adapter_guid: str, mac_address: str) -> _AdapterMacBacku
     if subkey is None:
         raise HotspotError("未找到所选热点网卡的驱动参数，无法设置自定义 MAC。该网卡可能不支持此方式。")
     backup = _read_network_address_backup(adapter_guid, subkey)
+    try:
+        record = recovery.new_recovery_record(
+            kind=recovery.KIND_NETWORK_ADDRESS,
+            adapter_guid=adapter_guid,
+            registry_subkey=subkey,
+            original_exists=backup.had_value,
+            original_value=backup.value if backup.had_value else None,
+            original_value_type=backup.value_type if backup.had_value else None,
+            intended_value=mac_address.replace(":", ""),
+            intended_value_type=winreg.REG_SZ,
+        )
+    except recovery.RecoveryRecordError as exc:
+        raise HotspotError(
+            "所选网卡原来的 MAC 驱动参数格式无法安全写入恢复记录，未修改网卡。"
+            "为避免丢失原值，已停止设置自定义 MAC。"
+        ) from exc
+    # 必须先落盘并回读成功，之后才允许写注册表或重启网卡。
+    _persist_recovery_record(record)
     try:
         _set_network_address_value(subkey, winreg.REG_SZ, mac_address.replace(":", ""))
     except OSError as exc:
@@ -1049,11 +1210,29 @@ def _restore_driver_mac(backup: _AdapterMacBackup) -> None:
             "如仍失败，请在设备管理器中检查该网卡的 NetworkAddress 设置或重启电脑。"
         ) from exc
     try:
+        actual = _read_network_address_backup(backup.adapter_guid, backup.subkey)
+    except HotspotError as exc:
+        raise HotspotError(
+            "写回原来的 MAC 驱动参数后无法回读校验，恢复记录已保留。请保留管理员权限后重试关闭热点。"
+        ) from exc
+    value_matches = (
+        not backup.had_value
+        or (actual.value == backup.value and actual.value_type == backup.value_type)
+    )
+    if actual.had_value != backup.had_value or not value_matches:
+        raise HotspotError(
+            "写回原来的 MAC 驱动参数后回读校验未通过，恢复记录已保留。"
+            "请保留管理员权限后重试关闭热点；如仍失败，请在设备管理器中检查该网卡的 NetworkAddress 设置。"
+        )
+    try:
         _restart_net_adapter(backup.adapter_guid)
     except Exception as exc:
         raise HotspotError(
-            "已写回原来的 MAC 驱动参数，但重新加载热点网卡失败。请确认网卡仍在位后重试关闭热点。"
+            "已写回原来的 MAC 驱动参数，但重新加载热点网卡失败，恢复记录已保留。"
+            "请确认网卡仍在位后重试关闭热点。"
         ) from exc
+    # 只有回读原值并成功重载后才解决记录；清除失败时保留记录供下次启动核对。
+    _resolve_recovery_target(recovery.KIND_NETWORK_ADDRESS, backup.adapter_guid, backup.subkey)
 
 
 def _wait_for_adapter_physical_mac(adapter_guid: str, expected_mac: str, timeout: float = 10.0) -> None:
@@ -1110,7 +1289,9 @@ exit 0
         )
 
 
-def _assess_driver_health(adapter_guid: str, entries: Optional[dict]) -> DriverHealth:
+def _assess_driver_health(
+    adapter_guid: str, entries: Optional[dict], *, require_wfd_child: bool = True
+) -> DriverHealth:
     """只读判断所选网卡是否适合执行自动驱动修复；任何缺失或不一致都拒绝。"""
     if not isinstance(entries, dict) or not entries:
         return DriverHealth(False, False, ("network_snapshot_unavailable",))
@@ -1135,7 +1316,7 @@ def _assess_driver_health(adapter_guid: str, entries: Optional[dict]) -> DriverH
                 reasons.append("mac_invalid")
     if not str(info.get("pnp_device_id") or "").strip():
         reasons.append("pnp_identity_missing")
-    if not _adapter_has_wifi_direct_child(adapter_guid, entries):
+    if require_wfd_child and not _adapter_has_wifi_direct_child(adapter_guid, entries):
         reasons.append("wfd_child_missing")
     # 缺少原生 PnP 健康元数据（旧 schema 1 或 PowerShell 回退快照）时不能证明
     # PnP 状态正常，不允许自动修复；频段已匹配的普通启动不经过这里。
@@ -1191,37 +1372,76 @@ def _prepare_driver_band(
     # 自动修复前先通过健康门禁并消耗本次启动的唯一修复额度。
     _authorize_driver_repair("write_and_reload")
     try:
+        record = recovery.new_recovery_record(
+            kind=recovery.KIND_CHANNEL_MODE,
+            adapter_guid=adapter_guid,
+            registry_subkey=entry.subkey,
+            original_exists=True,
+            original_value=entry.mode,
+            original_value_type=entry.value_type,
+            intended_value=desired,
+            intended_value_type=entry.value_type,
+        )
+    except recovery.RecoveryRecordError as exc:
+        raise HotspotError(
+            "所选网卡原来的频段驱动参数无法安全写入恢复记录，未修改网卡。"
+            "为避免丢失原值，已停止调整驱动频段设置。"
+        ) from exc
+    # 先原子落盘并回读恢复记录，再允许写 ChannelMode 或重启网卡。
+    _persist_recovery_record(record)
+    try:
         _write_channel_mode(entry, desired)
     except OSError as exc:
         raise HotspotError(
             "检测到所选 Wi-Fi 网卡的驱动频段模式（Channel Mode）会把 5 GHz 热点回落到 2.4 GHz；"
             "自动调整该驱动设置需要管理员权限。请以管理员身份运行 canwifi 后重试，"
             "或在设备管理器的网卡高级设置中把 Channel Mode 改为 5G Only。"
+            "未修改驱动，恢复记录已保留，将在下次启动时核对。"
         ) from exc
     try:
         _restart_net_adapter(adapter_guid)
     except Exception as exc:
-        if _ACTIVE_DRIVER_REPAIR_GATE.get() is not None:
-            # 受控路径不再为回滚做第二次自动重启（那会突破每次启动仅一次修复的额度）。
-            # 只写回原注册表值，由用户下一次明确操作或手动处理时再加载。
-            try:
-                _write_channel_mode(entry, entry.mode)
-            except Exception:
-                pass
-            message = "已写入频段设置，但重启网卡失败；已写回原驱动模式值，未再次自动重启网卡。"
-            if isinstance(exc, HotspotError):
-                raise HotspotError(message + str(exc)) from exc
-            raise HotspotError(message + "请刷新网卡列表后重试。") from exc
+        gated = _ACTIVE_DRIVER_REPAIR_GATE.get() is not None
+        restored = False
         try:
             _write_channel_mode(entry, entry.mode)
-            _restart_net_adapter(adapter_guid)
+            readback = _find_channel_mode_entry(adapter_guid)
+            if (
+                readback is None
+                or readback.mode != entry.mode
+                or readback.value_type != entry.value_type
+            ):
+                raise HotspotError("回写原驱动模式后回读校验未通过")
+            if not gated:
+                _restart_net_adapter(adapter_guid)
+            restored = True
         except Exception:
-            pass
-        message = "已写入频段设置，但重启网卡失败，已尝试恢复原驱动模式。"
+            restored = False
+        if restored:
+            if gated:
+                # 受控路径不再为回滚做第二次自动重启，避免突破本次启动的唯一修复额度。
+                # 原值已写回但网卡尚未重载，不能当作恢复完成；保留记录让下次健康启动先重载再清除。
+                resolved = False
+                message = (
+                    "已写入频段设置，但重启网卡失败；已写回原驱动模式值，未再次自动重启网卡。"
+                    "恢复记录已保留，将在下次启动时先重新加载网卡再核对。"
+                )
+            else:
+                resolved = _resolve_recovery_record(record.id)
+                message = "已写入频段设置，但重启网卡失败，已尝试恢复原驱动模式并重新加载网卡。"
+            if not gated and not resolved:
+                message += "恢复记录暂未清除，将在下次启动时自动核对。"
+        else:
+            message = (
+                "已写入频段设置，但重启网卡失败；回写原驱动模式值失败，未能恢复原驱动模式，"
+                "恢复记录已保留，未再次自动重启网卡。"
+                if gated
+                else "已写入频段设置，但重启网卡失败，且未能恢复原驱动模式，恢复记录已保留。"
+            )
         if isinstance(exc, HotspotError):
             raise HotspotError(message + str(exc)) from exc
         raise HotspotError(message + "请刷新网卡列表后重试。") from exc
-    return DriverBandPolicy(True, True, entry.mode, desired)
+    return DriverBandPolicy(True, True, entry.mode, desired, record.id)
 
 
 def _wait_for_wifi_adapter(
@@ -1260,9 +1480,18 @@ def _verify_actual_band(ssid: str, scanner_guid: str) -> Optional[str]:
     return observation.band if observation is not None else None
 
 
-def _check_observed_band(requested: Optional[str], observed: Optional[str]) -> None:
+def _check_observed_band(
+    requested: Optional[str], observed: Optional[str], *, allow_unmeasured: bool = False
+) -> VerificationState:
+    """核对独立扫描频段；返回确认状态，硬约束无实测或错频时抛错。"""
     if observed is None:
-        return
+        if requested in ("2.4", "5") and not allow_unmeasured:
+            requested_name = _BAND_LABELS.get(requested, requested)
+            raise HotspotError(
+                f"无法确认热点实际频段：请求固定使用 {requested_name}，但独立扫描没有得到实测结果。"
+                "为避免把未实测当作已满足固定频段要求，热点不会标记为启动成功；请稍后重试或检查扫描网卡。"
+            )
+        return VerificationState.UNCONFIRMED
     if requested in ("2.4", "5") and observed != requested:
         requested_name = _BAND_LABELS.get(requested, requested)
         observed_name = _BAND_LABELS.get(observed, observed)
@@ -1272,6 +1501,28 @@ def _check_observed_band(requested: Optional[str], observed: Optional[str]) -> N
             "所选网卡的驱动或硬件没有按请求切换频段；请更新网卡驱动、更换支持该频段的网卡，"
             "或改选可用的频段后重试。"
         )
+    return VerificationState.CONFIRMED if observed in ("2.4", "5") else VerificationState.UNCONFIRMED
+
+
+def _observe_hotspot_sharing(uplink_guid: str, private_guid: str) -> VerificationState:
+    """只读核对 ICS：上行必须是公用共享(type 0)，热点端点必须是专用共享(type 1)。"""
+    try:
+        rows = hosted_network.read_ics_sharing((uplink_guid, private_guid))
+    except Exception:
+        return VerificationState.UNCONFIRMED
+    if not isinstance(rows, dict):
+        return VerificationState.UNCONFIRMED
+    public = rows.get(_canonical_guid(uplink_guid))
+    private = rows.get(_canonical_guid(private_guid))
+    public_ok = (
+        isinstance(public, dict) and public.get("enabled") is True
+        and type(public.get("type")) is int and public.get("type") == 0
+    )
+    private_ok = (
+        isinstance(private, dict) and private.get("enabled") is True
+        and type(private.get("type")) is int and private.get("type") == 1
+    )
+    return VerificationState.CONFIRMED if public_ok and private_ok else VerificationState.UNCONFIRMED
 
 
 def _choose_band_scanner(available: dict, chosen_guid: str, uplink_guid: Optional[str]) -> Optional[str]:
@@ -1461,9 +1712,9 @@ def _configure_and_start(
 ) -> None:
     """按新凭据（以及可选频段）配置当前热点并等待启动完成。
 
-    已开启的旧热点先停止，使其旧配置失效；调用方负责在异常时清理。
+    调用方先确认没有外部热点，只配置并启动本次新建的管理器，不停止未知承载；
+    启动或验证失败时由调用方清理本次创建的资源。
     """
-    _stop_tethering_manager(runtime, manager, "关闭旧热点", adapter_guid)
     config = manager.get_current_access_point_configuration()
     config.ssid = ssid
     config.passphrase = passphrase
@@ -1499,6 +1750,10 @@ class HotspotManager:
         # 生命周期是唯一持久真相源；旧布尔字段只作为只读/测试兼容视图。
         self._lifecycle_state = HotspotLifecycleState.STOPPED
         self._cleanup_after_start_timeout = False
+        # 三项事实各自独立，仅在成功启动时写入；停止或失败后清空。
+        self.binding_state: Optional[VerificationState] = None
+        self.sharing_state: Optional[VerificationState] = None
+        self.band_state: Optional[VerificationState] = None
         self.band: Optional[str] = None
         # 只在当前实例第一次真正进入 WinRT 启动路径前预检一次；不写任何敏感信息。
         self._trace_path = trace_path
@@ -1660,6 +1915,21 @@ class HotspotManager:
             self._ics_preflight_done = False
         return ok
 
+    def _confirm_hotspot_sharing(self, uplink_guid: str, private_guid: str) -> VerificationState:
+        """在有界窗口内只读确认共享配对；无法确认则抛错，由调用方清理本次热点。"""
+        deadline = time.monotonic() + max(0.0, float(_SHARE_CONFIRM_TIMEOUT))
+        while True:
+            state = _observe_hotspot_sharing(uplink_guid, private_guid)
+            if state is VerificationState.CONFIRMED:
+                return state
+            now = time.monotonic()
+            if now >= deadline:
+                raise HotspotError(
+                    "未能确认互联网共享已生效：Windows 尚未将上行网卡与热点虚拟网卡配对为公用/专用共享关系。"
+                    "热点不会标记为可用；请确认以管理员身份运行 canwifi、SharedAccess 服务正常后重试。"
+                )
+            time.sleep(min(_SHARE_CONFIRM_POLL_INTERVAL, max(0.0, deadline - now)))
+
     def _note_trace_lifecycle(self, trace: "_StartupTrace", error: Optional[BaseException] = None) -> None:
         """只记录修复预算、健康原因与生命周期结果，不写入任何凭据。"""
         trace.note("driver_repair_used", self.driver_repair_budget.used)
@@ -1668,7 +1938,222 @@ class HotspotManager:
         if isinstance(error, DriverHealthBlocked):
             trace.note("driver_health_reasons", list(error.health.reasons))
 
-    def create_hotspot(self, ssid: str, passphrase: str, adapter_id: Optional[str] = None, band: Optional[str] = None, ssid_24: Optional[str] = None, custom_mac: Optional[str] = None) -> None:
+    def _recover_missing_wfd_with_authorization(
+        self, runtime, friendly, chosen_guid: str, uplink_guid: str,
+        authorization, trace: "_StartupTrace",
+    ):
+        """仅在用户单独授权且网卡健康时重启一次 WlanSvc，并确认所选网卡恢复出 WFD 端点。"""
+        action = HighImpactAction.RESTART_WLAN_SERVICE
+        if not isinstance(authorization, HighImpactRecoveryAuthorization):
+            raise HighImpactRecoveryRequired(
+                "所选网卡没有出现 Wi-Fi Direct 端点，无法启动现代热点。"
+                "重启 Windows 无线网络服务会短暂断开 Wi-Fi，必须由用户单独授权，canwifi 不会自动执行；"
+                "请重新插拔 USB 无线网卡或重启电脑后再试，或明确授权本次重启无线网络服务后重试。",
+                action,
+            )
+        authorization.ensure_available(action)
+        health = _assess_driver_health(chosen_guid, friendly, require_wfd_child=False)
+        if not health.healthy:
+            reasons = "、".join(health.reasons) or "状态未知"
+            raise DriverHealthBlocked(
+                health,
+                f"所选 Wi-Fi 网卡健康状态未知或异常（{reasons}），即使已获授权也不会重启 Windows 无线网络服务。"
+                "请重新插拔该 USB 无线网卡或重启电脑后再试。",
+            )
+        authorization.consume(action)
+        trace.note("high_impact_action", action.value)
+        try:
+            hosted_network.restart_wlan_service()
+        except Exception as exc:
+            raise HotspotError(
+                "已获授权重启 Windows 无线网络服务，但重启失败："
+                f"{exc}。请确认 Wi-Fi 网卡仍在位，并手动检查网络后再试。"
+            ) from exc
+        recovery_deadline = time.monotonic() + _WFD_RECOVERY_TIMEOUT
+        refreshed = friendly
+        while True:
+            refreshed = _query_net_adapters()
+            if _adapter_has_wifi_direct_child(chosen_guid, refreshed):
+                break
+            remaining = recovery_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.4, remaining))
+        if not _adapter_has_wifi_direct_child(chosen_guid, refreshed):
+            raise HotspotError(
+                "已获授权重启 Windows 无线网络服务，但所选 Wi-Fi 网卡仍未出现 Wi-Fi Direct 端点；"
+                "不会自动改用旧式热点，也不会再次重启服务。请重新插拔 USB 无线网卡或重启电脑后再试。"
+            )
+        profile = _wait_for_internet_uplink_profile(runtime, uplink_guid)
+        target = _wait_for_wifi_adapter(
+            runtime, chosen_guid,
+            failure_message="恢复无线网络服务后没有重新找到所选 Wi-Fi 网卡，请刷新网卡列表后重试。",
+        )
+        entries = _enumerate_wifi_adapters(runtime)
+        available = dict(entries)
+        if chosen_guid not in available:
+            raise HotspotError("恢复无线网络服务后没有重新找到所选 Wi-Fi 网卡，请刷新网卡列表后重试。")
+        scanner_guid = _choose_band_scanner(available, chosen_guid, uplink_guid)
+        trace.lap("wlan_service_restart")
+        return profile, target, entries, available, scanner_guid
+
+    def _reset_shared_access_with_authorization(
+        self, friendly, authorization, trace: "_StartupTrace",
+    ) -> None:
+        """仅在后台 DNS 探测失败、无活动热点且用户单独授权时重置一次 SharedAccess。"""
+        action = HighImpactAction.RESET_SHARED_ACCESS
+        if not isinstance(authorization, HighImpactRecoveryAuthorization):
+            return
+        if authorization.action is not action or not self._ics_repair_pending or self._ics_preflight_done:
+            return
+        if not isinstance(friendly, dict) or not friendly:
+            return
+        if _active_wifi_direct_adapters(friendly) or _hosted_virtual_adapter_guid(friendly) is not None:
+            return
+        authorization.ensure_available(action)
+        authorization.consume(action)
+        self._ics_preflight_done = True
+        trace.note("high_impact_action", action.value)
+        try:
+            _restart_ics_service()
+        except Exception as exc:
+            trace.note("ics_preflight_failed", True)
+            raise HotspotError(
+                "已获授权重置 Windows 互联网连接共享（ICS）服务，但重置失败："
+                f"{exc}。热点未启动；请手动检查共享服务后再试。"
+            ) from exc
+        self._ics_repair_pending = False
+        self.ics_preflight_repaired = True
+        trace.note("ics_preflight_reset", True)
+        trace.lap("ics_preflight_reset")
+
+    def _recover_pending_driver_records(
+        self, adapter_guid: str, friendly: dict, trace: "_StartupTrace",
+    ) -> bool:
+        """启动前核对所选网卡未完成的驱动修改；只在目标、当前值与健康全部匹配时恢复原值。"""
+        target_guid = str(adapter_guid).lower()
+        records = [
+            record for record in _load_pending_recovery_records()
+            if record.adapter_guid == target_guid
+        ]
+        if not records:
+            return False
+        health = _assess_driver_health(adapter_guid, friendly, require_wfd_child=False)
+        if not health.healthy:
+            reasons = "、".join(health.reasons) or "状态未知"
+            raise HotspotError(
+                "检测到上次未完成的网卡驱动修改，但所选网卡当前健康状态不适合自动恢复"
+                f"（{reasons}）。已保留恢复记录并停止启动；请重新插拔该 USB 无线网卡或重启电脑后再试。"
+            )
+        restored_any = False
+        for record in reversed(records):
+            if record.kind == recovery.KIND_CHANNEL_MODE:
+                restored_any = self._recover_channel_mode_record(adapter_guid, record, trace) or restored_any
+            elif record.kind == recovery.KIND_NETWORK_ADDRESS:
+                restored_any = self._recover_network_address_record(adapter_guid, record, trace) or restored_any
+        return restored_any
+
+    def _recover_channel_mode_record(self, adapter_guid: str, record, trace: "_StartupTrace") -> bool:
+        current = _find_channel_mode_entry(adapter_guid)
+        mismatch_message = (
+            "检测到上次未完成的驱动频段修改，但当前网卡目标、参数类型或当前值与恢复记录不一致；"
+            "为避免覆盖其他修改，已保留恢复记录并停止启动。请重新插拔该 USB 无线网卡或重启电脑后再试。"
+        )
+        if (
+            current is None
+            or current.subkey != record.registry_subkey
+            or current.value_type != record.original_value_type
+        ):
+            raise HotspotError(mismatch_message)
+        if current.mode == record.original_value:
+            # 原值已写入注册表不代表驱动已重载：上次可能停在“回写成功但重载失败”。
+            # 记录仍是未解决状态，必须重新加载一次成功后才能清除。
+            try:
+                _restart_net_adapter(adapter_guid)
+            except Exception as exc:
+                raise HotspotError(
+                    "检测到上次未完成的驱动频段修改，原值已在注册表但重新加载网卡失败："
+                    f"{exc}。恢复记录已保留，热点未启动；请重新插拔该 USB 无线网卡或重启电脑后再试。"
+                ) from exc
+        else:
+            if current.mode != record.intended_value:
+                raise HotspotError(mismatch_message)
+            try:
+                _write_channel_mode(current, int(record.original_value))
+                readback = _find_channel_mode_entry(adapter_guid)
+                if (
+                    readback is None
+                    or readback.mode != record.original_value
+                    or readback.value_type != record.original_value_type
+                ):
+                    raise HotspotError("回写后回读校验未通过")
+                _restart_net_adapter(adapter_guid)
+            except Exception as exc:
+                raise HotspotError(
+                    "检测到上次未完成的驱动频段修改，自动恢复原值失败："
+                    f"{exc}。恢复记录已保留，热点未启动；请重新插拔该 USB 无线网卡或重启电脑后再试。"
+                ) from exc
+        _resolve_recovery_record(record.id)
+        trace.lap("recover_driver_record")
+        return True
+
+    def _recover_network_address_record(self, adapter_guid: str, record, trace: "_StartupTrace") -> bool:
+        mismatch_message = (
+            "检测到上次未完成的 MAC 驱动修改，但当前网卡目标、当前值与恢复记录不一致；"
+            "为避免覆盖其他修改，已保留恢复记录并停止启动。请重新插拔该 USB 无线网卡或重启电脑后再试。"
+        )
+        subkey = _find_adapter_driver_subkey(adapter_guid)
+        if subkey is None or subkey != record.registry_subkey:
+            raise HotspotError(mismatch_message)
+        try:
+            actual = _read_network_address_backup(adapter_guid, subkey)
+        except HotspotError as exc:
+            raise HotspotError(
+                "检测到上次未完成的 MAC 驱动修改，但无法读取当前值核对恢复记录；"
+                "已保留恢复记录并停止启动。"
+            ) from exc
+        original_matches = (
+            not record.original_exists and not actual.had_value
+        ) or (
+            record.original_exists and actual.had_value
+            and actual.value == record.original_value
+            and actual.value_type == record.original_value_type
+        )
+        if original_matches:
+            # 原值已写回也可能停在上次“重载失败”；不能只删记录而不确认驱动已重新加载。
+            try:
+                _restart_net_adapter(adapter_guid)
+            except Exception as exc:
+                raise HotspotError(
+                    "检测到上次未完成的 MAC 驱动修改，原值已在注册表但重新加载网卡失败："
+                    f"{exc}。恢复记录已保留，热点未启动；请重新插拔该 USB 无线网卡或重启电脑后再试。"
+                ) from exc
+            _resolve_recovery_record(record.id)
+            trace.lap("recover_driver_record")
+            return True
+        intended_matches = (
+            actual.had_value == record.intended_exists
+            and actual.value == record.intended_value
+            and actual.value_type == record.intended_value_type
+        )
+        if not intended_matches:
+            raise HotspotError(mismatch_message)
+        backup = _AdapterMacBackup(
+            adapter_guid, subkey, record.original_exists,
+            record.original_value, record.original_value_type,
+        )
+        try:
+            _restore_driver_mac(backup)
+        except HotspotError as exc:
+            raise HotspotError(
+                "检测到上次未完成的 MAC 驱动修改，自动恢复原值失败："
+                f"{exc} 恢复记录已保留，热点未启动。"
+            ) from exc
+        _resolve_recovery_record(record.id)
+        trace.lap("recover_driver_record")
+        return True
+
+    def create_hotspot(self, ssid: str, passphrase: str, adapter_id: Optional[str] = None, band: Optional[str] = None, ssid_24: Optional[str] = None, custom_mac: Optional[str] = None, *, recovery_authorization: Optional[HighImpactRecoveryAuthorization] = None) -> None:
         """用 adapter_id 指定的 Wi-Fi 网卡创建热点，共享当前互联网连接。
 
         band="auto" 表示 5 GHz 优先：5 GHz 启动失败，或独立扫描明确看到发射在
@@ -1686,7 +2171,9 @@ class HotspotManager:
         WFD 虚拟网卡地址为准。该修改仅在本次热点运行期间有效，停止或启动失败时
         还原原驱动参数。需要管理员权限、驱动支持和另一张 Wi-Fi 网卡用于独立观测。
         网关 DNS 代理只在启动成功后由调用方异步检查，本方法不等待、也不因
-        探测失败停止热点或重置共享服务。
+        探测失败停止热点或重置共享服务。检测到外部热点时直接报冲突，不停止或接管。
+        recovery_authorization 是用户在启动之外单独给出的一次性高影响恢复授权；
+        不传时绝不自动重启 WlanSvc 或重置 SharedAccess。
         """
         ssid = str(ssid) if ssid is not None else ""
         passphrase = str(passphrase) if passphrase is not None else ""
@@ -1707,6 +2194,9 @@ class HotspotManager:
 
         self.ics_preflight_repaired = False
         self.driver_repair_budget = DriverRepairBudget()
+        self.binding_state = None
+        self.sharing_state = None
+        self.band_state = None
         trace = _StartupTrace(self._trace_path)
         trace.note("band_requested", band_key or "saved")
         trace.note("band_reload_retries", 0)
@@ -1758,41 +2248,28 @@ class HotspotManager:
             # 旧式承载网络只支持 2.4 GHz，且必须先临时停用其他 Wi-Fi 网卡。
             # 在改动任何驱动频段/运行 WinRT 之前分流，避免把热点错绑到上行网卡。
             legacy_friendly = _query_net_adapters()
+            # 先报告外部热点冲突，再做任何启动动作；绝不停止或接管已有热点。
+            _reject_external_hotspot(legacy_friendly)
+            # 上次修改驱动后崩溃/回写失败时，先核对记录；只在健康、目标与值均匹配时
+            # 恢复原值，不停止外部热点，也不在值不匹配时覆盖其他程序的修改。
+            recovery_restored = self._recover_pending_driver_records(chosen_guid, legacy_friendly, trace)
+            if recovery_restored:
+                legacy_friendly = _query_net_adapters()
+                _reject_external_hotspot(legacy_friendly)
             legacy_only = _is_legacy_only_adapter(chosen_guid, legacy_friendly, is_uplink=False)
             trace.lap("preflight_checks")
             if legacy_only and band_key in ("auto", "5"):
-                # 1.7.3/1.7.4 真机回归：驱动重装或 WlanSvc 状态异常后，MediaTek 的
-                # WFD 子卡可能只是未重新枚举；此时启发式会把本可用 WinRT 5 GHz
-                # 的网卡误判为“仅旧式”。仅在用户要尝试 5 GHz 时重启一次
-                # WLAN AutoConfig（会短暂断开 Wi-Fi），等待所选网卡自己的 WFD
-                # 子卡重新出现后刷新 WinRT 对象、继续走 WinRT 路线；恢复不了
-                # 才保留旧式 2.4 GHz 兜底，不改注册表、不触碰上行网卡配置。
-                try:
-                    hosted_network.restart_wlan_service()
-                except Exception:
-                    pass
-                else:
-                    recovery_deadline = time.monotonic() + _WFD_RECOVERY_TIMEOUT
-                    while True:
-                        legacy_friendly = _query_net_adapters()
-                        if _adapter_has_wifi_direct_child(chosen_guid, legacy_friendly):
-                            break
-                        remaining = recovery_deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        time.sleep(min(0.4, remaining))
-                    if _adapter_has_wifi_direct_child(chosen_guid, legacy_friendly):
-                        profile = _wait_for_internet_uplink_profile(runtime, uplink_guid)
-                        target = _wait_for_wifi_adapter(
-                            runtime, chosen_guid,
-                            failure_message="恢复无线网络服务后没有重新找到所选 Wi-Fi 网卡，请刷新网卡列表后重试。",
-                        )
-                        entries = _enumerate_wifi_adapters(runtime)
-                        available = dict(entries)
-                        if chosen_guid not in available:
-                            raise HotspotError("恢复无线网络服务后没有重新找到所选 Wi-Fi 网卡，请刷新网卡列表后重试。")
-                        scanner_guid = _choose_band_scanner(available, chosen_guid, uplink_guid)
-                        legacy_only = False
+                # 缺少 WFD 端点时不再自动重启 WlanSvc：只有用户在启动之外单独
+                # 给出一次性授权且网卡健康，才允许恢复一次并继续现代热点路径；
+                # 否则明确失败，绝不自动改用旧式承载网络。
+                profile, target, entries, available, scanner_guid = (
+                    self._recover_missing_wfd_with_authorization(
+                        runtime, legacy_friendly, chosen_guid, uplink_guid,
+                        recovery_authorization, trace,
+                    )
+                )
+                legacy_friendly = _query_net_adapters()
+                legacy_only = False
             if legacy_only:
                 if custom_mac_value is not None:
                     raise HotspotError(
@@ -1805,35 +2282,31 @@ class HotspotManager:
                 )
                 trace.note("mode", "legacy")
                 self._note_trace_lifecycle(trace)
+                # 遥测必须对缺失/意外的状态保持保守：绝不把未知写成已确认，
+                # 也不能因为记录失败而改变一次真实启动的结果。
+                binding_state = self.binding_state if isinstance(self.binding_state, VerificationState) else VerificationState.UNCONFIRMED
+                sharing_state = self.sharing_state if isinstance(self.sharing_state, VerificationState) else VerificationState.UNCONFIRMED
+                band_state = self.band_state if isinstance(self.band_state, VerificationState) else VerificationState.UNCONFIRMED
+                trace.note("binding_verification", binding_state.value)
+                trace.note("sharing_verification", sharing_state.value)
+                trace.note("band_verification", "confirmed" if band_state is VerificationState.CONFIRMED else "unverified")
                 trace.finish("success")
                 return
-            # 首次启动不再预检 SharedAccess，避免为尚未发生的 DNS 故障固定等待。
-            # 只有后台探测确实失败过（_ics_repair_pending），用户下一次主动启动时
-            # 才在没有任何活动 WFD/Hosted 接口的前提下重置一次；仍有活动接口时绝不
-            # 触碰共享服务。预检不是启动前置条件，失败也不会阻止后续尝试。
-            if (
-                self._ics_repair_pending
-                and not self._ics_preflight_done
-                and bool(legacy_friendly)
-                and not _active_wifi_direct_adapters(legacy_friendly)
-                and _hosted_virtual_adapter_guid(legacy_friendly) is None
-                and _ics_service_is_running()
-            ):
-                self._ics_preflight_done = True
-                try:
-                    _restart_ics_service()
-                except Exception:
-                    trace.note("ics_preflight_failed", True)
-                else:
-                    self._ics_repair_pending = False
-                    self.ics_preflight_repaired = True
-                    trace.note("ics_preflight_reset", True)
-                    trace.lap("ics_preflight_reset")
+            # DNS 探测失败只告警；不再在下次启动时自动重置 SharedAccess。
+            # 只有用户单独授权 RESET_SHARED_ACCESS、确实有待修复告警且当前
+            # 没有任何活动 WFD/Hosted 接口时，才重置一次；失败明确报告。
+            self._reset_shared_access_with_authorization(legacy_friendly, recovery_authorization, trace)
+            if recovery_restored:
+                # 恢复记录可能重载了所选网卡，重新取得 WinRT 对象后再配置启动。
+                target = _wait_for_wifi_adapter(runtime, chosen_guid)
             driver_mode_changed = False
+            band_recovery_ids = []
             first_failure = None
             final_manager = None
             final_actual_band = None
             final_actual_bssid = None
+            final_band_state = None
+            final_sharing_state = None
             active_band = None
             active_ssid = ssid
             if custom_mac_value is not None:
@@ -1870,10 +2343,13 @@ class HotspotManager:
                 self.driver_repair_budget.consume(action)
 
             reload_retry_count = 0
+            unmeasured_allowed = band_key not in ("2.4", "5")
             for index, attempt_band in enumerate(attempt_bands):
                 attempt_ssid = alt_ssid if attempt_band == "2.4" and alt_ssid is not None else ssid
                 attempt_actual_band = None
                 attempt_actual_bssid = None
+                attempt_band_state = None
+                attempt_sharing_state = None
                 band_reload_retry_used = False
                 while True:
                     stage_prefix = f"{attempt_band or 'saved'}:"
@@ -1886,6 +2362,8 @@ class HotspotManager:
                             driver_policy = _prepare_driver_band(chosen_guid, attempt_band)
                         if driver_policy.changed:
                             driver_mode_changed = True
+                            if getattr(driver_policy, "recovery_id", None):
+                                band_recovery_ids.append(driver_policy.recovery_id)
                             # 网卡被重启过，旧 WinRT 对象可能失效，必须使用重新枚举的对象。
                             target = _wait_for_wifi_adapter(runtime, chosen_guid)
                         trace.lap(stage_prefix + "prepare_band")
@@ -1900,7 +2378,7 @@ class HotspotManager:
                             trace.lap(stage_prefix + "configure_and_start")
                             # 必须先确认实际发射接口，再做独立扫描；Windows 可能返回 SUCCESS
                             # 却把 AP 建到上行网卡（实测 Realtek + Intel 双 WiFi）。
-                            _wait_for_active_hotspot_binding(chosen_guid)
+                            private_wfd_guid = _wait_for_active_hotspot_binding(chosen_guid)
                             trace.lap(stage_prefix + "verify_binding")
                             # WinRT 的配置值不代表无线电真的应用了频段/MAC。用另一张 Wi-Fi 网卡
                             # 独立扫描信标；自定义 MAC 模式还必须实测 BSSID 与填写地址或派生值匹配。
@@ -1919,17 +2397,25 @@ class HotspotManager:
                                 _check_observed_bssid(
                                     custom_mac_value, attempt_actual_bssid, current_wfd_macs, mac_baseline
                                 )
-                                _check_observed_band(attempt_band, attempt_actual_band)
+                                attempt_band_state = _check_observed_band(
+                                    attempt_band, attempt_actual_band, allow_unmeasured=unmeasured_allowed
+                                )
                             elif attempt_band is not None and scanner_guid is not None:
                                 attempt_actual_band = _verify_actual_band(attempt_ssid, scanner_guid)
                                 trace.lap(stage_prefix + "verify_actual_band")
-                                # WinRT 已成功启动，且上面已确认活动 WFD 接口属于所选
-                                # 热点网卡。旁路扫描超时只是“没有证据”，不是“实测错频”。
-                                # 1.7.10 真机中旧驱动重载后的 AP 已正常承载，但扫描器 15 秒
-                                # 未看到信标，旧逻辑因此关闭正常热点并回退，造成双重失败。
-                                # 保留热点并让界面明确显示频段未独立确认；只有确定
-                                # 扫到另一个频段（ObservedBandMismatch）才进入纠错/回退。
-                                _check_observed_band(attempt_band, attempt_actual_band)
+                                # 固定频段必须实测匹配；自动模式无实测仅可报告未确认，
+                                # 实测错频仍抛 ObservedBandMismatch 进入纠错/回退。
+                                attempt_band_state = _check_observed_band(
+                                    attempt_band, attempt_actual_band, allow_unmeasured=unmeasured_allowed
+                                )
+                            else:
+                                # 没有独立扫描器（自动或保留原设置）时只能如实标记未确认。
+                                attempt_band_state = _check_observed_band(
+                                    attempt_band, None, allow_unmeasured=unmeasured_allowed
+                                )
+                            # WinRT 报 ON 不等于共享已建立：只读确认上行公用、WFD 专用配对。
+                            attempt_sharing_state = self._confirm_hotspot_sharing(uplink_guid, private_wfd_guid)
+                            trace.lap(stage_prefix + "verify_sharing")
                         except Exception as attempt_exc:
                             # 不要留下一个已经启动、却未登记到本管理器且频段/绑定不合格的热点。
                             # 如果清理本身失败，绝不能把「清理失败」当成可回退的普通启动失败：
@@ -1985,6 +2471,8 @@ class HotspotManager:
                                         f"{attempt_exc}\n此外，驱动没有确认重新加载所选热点网卡，已停止重试。"
                                     ) from attempt_exc
                                 driver_mode_changed = True
+                                if getattr(reload_policy, "recovery_id", None):
+                                    band_recovery_ids.append(reload_policy.recovery_id)
                                 target = _wait_for_wifi_adapter(runtime, chosen_guid)
                                 band_reload_retry_used = True
                                 reload_retry_count += 1
@@ -2018,6 +2506,8 @@ class HotspotManager:
                         final_manager = manager
                         final_actual_band = attempt_actual_band
                         final_actual_bssid = attempt_actual_bssid
+                        final_band_state = attempt_band_state
+                        final_sharing_state = attempt_sharing_state
                         active_band = attempt_band
                         active_ssid = attempt_ssid
                         break
@@ -2082,15 +2572,20 @@ class HotspotManager:
         self.custom_mac = custom_mac_value
         self.actual_bssid = final_actual_bssid
         self._mac_backup = mac_backup
+        self.binding_state = VerificationState.CONFIRMED
+        self.sharing_state = final_sharing_state
+        self.band_state = final_band_state
         self._transition(HotspotLifecycleState.RUNNING)
+        # 启动、绑定、共享与频段核验已通过：本次写入的频段值被视为有效配置，
+        # 解决对应恢复记录；清除失败时保留记录，下次启动只做只读核对/恢复。
+        _resolve_recovery_records(band_recovery_ids)
         trace.note("effective_band", active_band or "saved")
         trace.note("driver_mode_changed", driver_mode_changed)
         trace.note("fallback", first_failure is not None)
         self._note_trace_lifecycle(trace)
-        if final_actual_band is None and active_band in ("2.4", "5"):
-            trace.note("band_verification", "unverified")
-        elif final_actual_band is not None:
-            trace.note("band_verification", "confirmed")
+        trace.note("binding_verification", self.binding_state.value)
+        trace.note("sharing_verification", self.sharing_state.value)
+        trace.note("band_verification", "confirmed" if self.band_state is VerificationState.CONFIRMED else "unverified")
         trace.note("dns_probe", "background")
         trace.finish("success")
 
@@ -2106,12 +2601,12 @@ class HotspotManager:
             except Exception as exc:
                 errors.append(str(exc) or "解除 Internet 连接共享失败")
         if current.hosted_running:
-            hosted_network.stop_hosted_network()
             try:
+                hosted_network.stop_hosted_network()
                 _wait_for_hosted_virtual_adapter_stopped(10.0)
                 current = replace(current, hosted_running=False)
             except Exception as exc:
-                errors.append(str(exc))
+                errors.append(str(exc) or "停止旧式承载网络失败")
         if current.disabled_adapters:
             still_disabled = []
             for guid in current.disabled_adapters:
@@ -2134,12 +2629,26 @@ class HotspotManager:
         Hosted Network 没有指定物理网卡的接口，Windows 会在其他已启用的 Wi-Fi
         网卡上选择承载接口。因此先临时停用其他 Wi-Fi 网卡（含上行），启动旧式
         虚拟网卡后恢复原网卡，再把恢复后的上行共享给 Hosted 虚拟网卡。
+        已有外部 WFD 或旧式承载活动时直接报冲突，绝不停止或接管它们。
         """
+        if not _LEGACY_HOSTED_NETWORK_ENABLED:
+            raise HotspotError(
+                "旧式承载网络兼容模式默认停用：该路径仍可能通过命令行传递无线密钥并改写已有共享，"
+                "尚未完成类型化 wlanapi 迁移。请更新该网卡驱动以使用 Windows 现代移动热点；"
+                "现代路径不可用时 canwifi 不会自动回退到旧式承载网络。"
+            )
         if band_key == "5":
             raise HotspotError(
                 "这张网卡只有 Windows 旧式承载网络可用，它只支持 2.4 GHz，不能创建 5 GHz 热点。"
                 "请改选 2.4 GHz 或 5 GHz 优先（后者会直接使用 2.4 GHz）。"
             )
+        latest_friendly = _query_net_adapters()
+        if not isinstance(latest_friendly, dict) or not latest_friendly:
+            raise HotspotError(
+                "无法读取当前网络适配器状态，不能确认是否已有热点运行，已停止启动；请稍后重试。"
+            )
+        _reject_external_hotspot(latest_friendly)
+        friendly = latest_friendly
         if self._lifecycle_state is HotspotLifecycleState.STOPPED:
             # 仅私有单测会直接调用此方法；正常路径由 create_hotspot 已转入 STARTING。
             self._transition(HotspotLifecycleState.STARTING)
@@ -2150,13 +2659,6 @@ class HotspotManager:
         disabled: list[str] = []
         session: Optional[_LegacyHotspotSession] = None
         try:
-            # 承载网络接口不由我们指定。先停止旧的 Hosted 实例，避免复用它时仍带着旧配置。
-            if _hosted_virtual_adapter_guid(_query_net_adapters()) is not None:
-                hosted_network.stop_hosted_network()
-                try:
-                    _wait_for_hosted_virtual_adapter_stopped(10.0)
-                except Exception as exc:
-                    raise HotspotError("已有旧式承载网络正在运行，且无法在此时停止：" + str(exc)) from exc
             # Hosted Network 会优先选其他 Wi-Fi 网卡（本机就是 Intel 上行），先让它们离线。
             for other_guid, info in friendly.items():
                 if not isinstance(info, dict) or other_guid == chosen_guid:
@@ -2196,7 +2698,9 @@ class HotspotManager:
             observed_band = None
             if scanner_guid:
                 observed_band = _verify_actual_band(active_ssid, scanner_guid)
-                _check_observed_band("2.4", observed_band)
+            legacy_band_state = _check_observed_band(
+                "2.4", observed_band, allow_unmeasured=band_key not in ("2.4", "5")
+            )
         except Exception as exc:
             original = exc if isinstance(exc, HotspotError) else HotspotError(str(exc))
             if session is None:
@@ -2240,6 +2744,11 @@ class HotspotManager:
         self.custom_mac = None
         self.actual_bssid = None
         self.legacy_mode = True
+        # 旧式路线没有独立的 WFD 父设备证据；绑定不冒充已确认。ICS bind_ics
+        # 已回读公用/专用标志和网关地址，频段按实测结果如实标记。
+        self.binding_state = VerificationState.UNCONFIRMED
+        self.sharing_state = VerificationState.CONFIRMED
+        self.band_state = legacy_band_state
         self._transition(HotspotLifecycleState.RUNNING)
 
     def stop_hotspot(self) -> None:
@@ -2288,6 +2797,9 @@ class HotspotManager:
             self.custom_mac = None
             self.actual_bssid = None
             self.legacy_mode = False
+            self.binding_state = None
+            self.sharing_state = None
+            self.band_state = None
             self._transition(HotspotLifecycleState.STOPPED)
             return
         if self._tethering_manager is None and self._mac_backup is None:
@@ -2325,6 +2837,9 @@ class HotspotManager:
         self._mac_backup = None
         self._legacy_session = None
         self.legacy_mode = False
+        self.binding_state = None
+        self.sharing_state = None
+        self.band_state = None
         self._transition(HotspotLifecycleState.STOPPED)
 
 

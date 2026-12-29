@@ -13,8 +13,17 @@ from types import SimpleNamespace
 from contextlib import ExitStack
 from unittest.mock import call, patch
 
-from core import hosted_network, hotspot
-from core.hotspot import DriverBandPolicy, HotspotError, HotspotManager, ObservedBandMismatch
+from core import hosted_network, hotspot, recovery
+from core.hotspot import (
+    DriverBandPolicy,
+    HighImpactAction,
+    HighImpactRecoveryAuthorization,
+    HotspotError,
+    HotspotLifecycleState,
+    HotspotManager,
+    ObservedBandMismatch,
+    VerificationState,
+)
 from core.netprobe import AdapterInventory
 
 
@@ -107,6 +116,8 @@ class FakeTetheringManager:
     next_start_status = TetheringOperationStatus.SUCCESS
     next_stop_status = TetheringOperationStatus.SUCCESS
     start_statuses = []
+    # 测试夹具通过该钩子同步 WFD 接口状态；生产代码不依赖此替身字段。
+    status_hook = None
 
     @classmethod
     def reset(cls):
@@ -116,6 +127,7 @@ class FakeTetheringManager:
         cls.next_start_status = TetheringOperationStatus.SUCCESS
         cls.next_stop_status = TetheringOperationStatus.SUCCESS
         cls.start_statuses = []
+        cls.status_hook = None
 
     @classmethod
     def create_from_connection_profile(cls, profile, adapter):
@@ -151,6 +163,8 @@ class FakeTetheringManager:
         status = self.start_statuses.pop(0) if self.start_statuses else self.next_start_status
         if status in (TetheringOperationStatus.SUCCESS, TetheringOperationStatus.ALREADY_ON):
             self.tethering_operational_state = TetheringOperationalState.ON
+            if type(self).status_hook is not None:
+                type(self).status_hook(self.adapter, True)
             return FakeOperation(FakeResult(status))
         return FakeOperation(FakeResult(status, "模拟网卡拒绝"))
 
@@ -158,6 +172,8 @@ class FakeTetheringManager:
         self.operations.append(("stop",))
         if self.next_stop_status == TetheringOperationStatus.SUCCESS:
             self.tethering_operational_state = TetheringOperationalState.OFF
+            if type(self).status_hook is not None:
+                type(self).status_hook(self.adapter, False)
         return FakeOperation(FakeResult(self.next_stop_status))
 
     def get_tethering_clients(self):
@@ -170,6 +186,13 @@ def wifi_adapter(guid):
 
 class HotspotManagerTests(unittest.TestCase):
     def setUp(self):
+        # 恢复记录测试全部写入临时目录，绝不触碰当前用户的真实恢复记录。
+        self.recovery_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.recovery_dir.cleanup)
+        self.recovery_path = os.path.join(self.recovery_dir.name, "recovery", "records.json")
+        recovery_path_patcher = patch.object(hotspot, "_recovery_records_path", return_value=self.recovery_path)
+        recovery_path_patcher.start()
+        self.addCleanup(recovery_path_patcher.stop)
         FakeTetheringManager.reset()
         self.usb_adapter = wifi_adapter(USB_ID)
         self.intel_adapter = wifi_adapter(INTEL_ID)
@@ -204,7 +227,7 @@ class HotspotManagerTests(unittest.TestCase):
             },
             WFD4_ID: {
                 "name": "本地连接* 12", "description": "Microsoft Wi-Fi Direct Virtual Adapter #4",
-                "status": "Up", "mac_address": "20-0D-B0-45-23-C3",
+                "status": "Disconnected", "mac_address": "20-0D-B0-45-23-C3",
                 "pnp_device_id": WFD4_PNP_ID, "parent_device_id": USB_PNP_ID,
             },
             INTEL_WFD_ID: {
@@ -215,6 +238,30 @@ class HotspotManagerTests(unittest.TestCase):
                 "parent_device_id": INTEL_PNP_ID,
             },
         }
+        self.wrong_binding_on_start = False
+
+        def sync_wfd(adapter, active):
+            adapter_guid = str(getattr(adapter, "network_adapter_id", "")).lower()
+            target = {USB_ID: WFD4_ID, INTEL_ID: INTEL_WFD_ID}.get(adapter_guid)
+            if target is None:
+                return
+            if active:
+                if adapter_guid == USB_ID and self.wrong_binding_on_start:
+                    # 模拟 Windows 把 WinRT 请求错绑到上行 Intel 的 WFD 接口。
+                    self.friendly[INTEL_WFD_ID]["status"] = "Up"
+                    self.friendly[WFD4_ID]["status"] = "Disconnected"
+                    return
+                # 测试显式布置另一张 WFD 活动（错绑/外部）时不覆盖现场。
+                others_active = any(
+                    guid != target and self.friendly[guid]["status"] == "Up"
+                    for guid in (WFD4_ID, INTEL_WFD_ID)
+                )
+                if not others_active:
+                    self.friendly[target]["status"] = "Up"
+            else:
+                self.friendly[target]["status"] = "Disconnected"
+
+        FakeTetheringManager.status_hook = sync_wfd
         self.probe_patcher = patch.object(hotspot, "_probe_ics_dns", return_value=True)
         self.restart_ics_patcher = patch.object(hotspot, "_restart_ics_service")
         self.probe = self.probe_patcher.start()
@@ -226,18 +273,26 @@ class HotspotManagerTests(unittest.TestCase):
         self.prepare_driver_patcher = patch.object(
             hotspot, "_prepare_driver_band", return_value=DriverBandPolicy()
         )
-        self.verify_band_patcher = patch.object(hotspot, "_verify_actual_band", return_value=None)
+        # 独立扫描在单测中由可控边界返回；固定频段默认得到与请求一致的实测结果。
+        self.verify_band_patcher = patch.object(hotspot, "_verify_actual_band", return_value="5")
+        # 共享状态由只读观察端口返回；读回逻辑本身在 HostedNetworkTests 单测。
+        self.observe_sharing_patcher = patch.object(
+            hotspot, "_observe_hotspot_sharing", return_value=VerificationState.CONFIRMED
+        )
         self.wait_adapter_patcher = patch.object(hotspot, "_wait_for_wifi_adapter")
         self.prepare_driver = self.prepare_driver_patcher.start()
         self.verify_band = self.verify_band_patcher.start()
+        self.observe_sharing = self.observe_sharing_patcher.start()
         self.wait_adapter = self.wait_adapter_patcher.start()
-        for patcher in (self.prepare_driver_patcher, self.verify_band_patcher, self.wait_adapter_patcher):
+        for patcher in (self.prepare_driver_patcher, self.verify_band_patcher, self.observe_sharing_patcher, self.wait_adapter_patcher):
             self.addCleanup(patcher.stop)
         for patcher in (
             patch.object(hotspot, "_runtime", self.runtime),
             patch.object(hotspot, "_query_net_adapters", return_value=self.friendly),
             # 状态机测试不等待真实轮询；等待窗口由 HotspotBindingTests 用假时钟单独验证。
             patch.object(hotspot, "_HOTSPOT_BINDING_WAIT_TIMEOUT", 0.0),
+            patch.object(hotspot, "_SHARE_CONFIRM_TIMEOUT", 0.0),
+            patch.object(hotspot, "_SHARE_CONFIRM_POLL_INTERVAL", 0.0),
             patch.object(hotspot, "_STOP_CONFIRM_SETTLE_TIMEOUT", 0.0),
             patch.object(hotspot, "_STOP_CONFIRM_INTERVAL", 0.0),
         ):
@@ -311,7 +366,7 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertFalse(manager._ics_repair_pending)
         self.assertTrue(manager.is_running)
 
-    def test_failed_background_dns_probe_schedules_reset_on_next_start(self):
+    def test_failed_background_dns_probe_resets_only_with_explicit_authorization(self):
         self.friendly[WFD4_ID]["status"] = "Disconnected"
         self.verify_band.return_value = "5"
         manager = HotspotManager()
@@ -325,22 +380,33 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertFalse(manager._ics_preflight_done)
         self.assertFalse(manager.is_running)
 
+        # 仅有失败探测还不够：普通启动绝不自动重置 SharedAccess。
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.restart_ics.assert_not_called()
+        self.assertTrue(manager._ics_repair_pending)
+        self.assertFalse(manager.ics_preflight_repaired)
+        self.assertEqual(len(FakeTetheringManager.created), 2)
+        self.assertTrue(manager.is_running)
+        manager.stop_hotspot()
+
+        # 用户单独给出一次性授权后，才在下一次主动启动前重置一次，且先于创建管理器。
         reset_seen = []
         def reset_ics():
             reset_seen.append(len(FakeTetheringManager.created))
         self.restart_ics.side_effect = reset_ics
-        with patch.object(hotspot, "_ics_service_is_running", return_value=True) as service:
-            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        authorization = HighImpactRecoveryAuthorization(HighImpactAction.RESET_SHARED_ACCESS)
+        manager.create_hotspot(
+            "LiteWifi-Test", "TestPass123", USB_ID, "5", recovery_authorization=authorization
+        )
 
-        # 仅在后台探测失败后，下一次用户主动启动前才重置，且发生在创建管理器之前。
-        self.assertEqual(reset_seen, [1])
-        service.assert_called_once_with()
+        self.assertEqual(reset_seen, [2])
+        self.assertTrue(authorization.consumed)
         self.restart_ics.assert_called_once_with()
         self.assertTrue(manager.ics_preflight_repaired)
         self.assertFalse(manager._ics_repair_pending)
         self.assertTrue(manager._ics_preflight_done)
         self.assertEqual(self.probe.call_count, 1)  # 仅显式后台探测；启动本身不探测。
-        self.assertEqual(len(FakeTetheringManager.created), 2)
+        self.assertEqual(len(FakeTetheringManager.created), 3)
         self.assertTrue(manager.is_running)
 
     def test_cancelled_or_successful_probe_does_not_schedule_repair(self):
@@ -374,7 +440,7 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertTrue(manager._ics_repair_pending)
         self.assertTrue(manager.is_running)
 
-    def test_scheduled_repair_never_touches_ics_while_a_hosted_hotspot_interface_is_active(self):
+    def test_existing_hosted_hotspot_conflicts_before_any_ics_repair(self):
         self.friendly[WFD4_ID]["status"] = "Disconnected"
         self.friendly["0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"] = {
             "name": "本地连接* 16", "description": "Microsoft Hosted Network Virtual Adapter",
@@ -384,36 +450,58 @@ class HotspotManagerTests(unittest.TestCase):
         }
         manager = HotspotManager()
         manager._ics_repair_pending = True
-        with patch.object(hotspot, "_ics_service_is_running", return_value=True) as service:
-            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID)
+        authorization = HighImpactRecoveryAuthorization(HighImpactAction.RESET_SHARED_ACCESS)
+        with self.assertRaisesRegex(hotspot.ExternalHotspotConflict, "已有热点"):
+            manager.create_hotspot(
+                "LiteWifi-Test", "TestPass123", USB_ID, "2.4", recovery_authorization=authorization
+            )
 
-        service.assert_not_called()
         self.restart_ics.assert_not_called()
+        self.assertFalse(authorization.consumed)
+        self.assertEqual(FakeTetheringManager.created, [])
         self.assertFalse(manager.ics_preflight_repaired)
         self.assertFalse(manager._ics_preflight_done)
         self.assertTrue(manager._ics_repair_pending)
 
-    def test_scheduled_repair_requires_nonempty_snapshot_and_running_ics_service(self):
-        self.verify_band.return_value = "5"
-        self.friendly[WFD4_ID]["status"] = "Disconnected"
+    def test_authorized_ics_reset_requires_snapshot_failed_probe_and_fresh_token(self):
         manager = HotspotManager()
         manager._ics_repair_pending = True
-        with patch.object(hotspot, "_query_net_adapters", return_value={}):
-            with patch.object(hotspot, "_ics_service_is_running", return_value=True) as service:
-                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
-        service.assert_not_called()
-        self.restart_ics.assert_not_called()
-        self.assertFalse(manager._ics_preflight_done)
-        self.assertTrue(manager._ics_repair_pending)
-        manager.stop_hotspot()
+        trace = SimpleNamespace(note=lambda *args: None, lap=lambda *args: None)
+        token = HighImpactRecoveryAuthorization(HighImpactAction.RESET_SHARED_ACCESS)
 
-        with patch.object(hotspot, "_ics_service_is_running", return_value=False) as service:
-            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
-        service.assert_called_once_with()
+        # 快照为空时不能确认没有活动热点，授权不消耗、服务不触碰。
+        manager._reset_shared_access_with_authorization({}, token, trace)
         self.restart_ics.assert_not_called()
+        self.assertFalse(token.consumed)
         self.assertFalse(manager._ics_preflight_done)
-        self.assertFalse(manager.ics_preflight_repaired)
         self.assertTrue(manager._ics_repair_pending)
+
+        # 动作不匹配的授权不执行、不消耗。
+        wrong = HighImpactRecoveryAuthorization(HighImpactAction.RESTART_WLAN_SERVICE)
+        manager._reset_shared_access_with_authorization(dict(self.friendly), wrong, trace)
+        self.restart_ics.assert_not_called()
+        self.assertFalse(wrong.consumed)
+
+        # 没有失败探测待处理时，即便有有效授权也不重置。
+        manager._ics_repair_pending = False
+        manager._reset_shared_access_with_authorization(dict(self.friendly), token, trace)
+        self.restart_ics.assert_not_called()
+        self.assertFalse(token.consumed)
+
+        # 满足全部前提时只重置一次；已消耗授权不可跨新故障复用。
+        manager._ics_repair_pending = True
+        manager._reset_shared_access_with_authorization(dict(self.friendly), token, trace)
+        self.assertEqual(self.restart_ics.call_count, 1)
+        self.assertTrue(token.consumed)
+        self.assertTrue(manager.ics_preflight_repaired)
+        self.assertFalse(manager._ics_repair_pending)
+        self.assertTrue(manager._ics_preflight_done)
+
+        manager._ics_repair_pending = True
+        manager._ics_preflight_done = False
+        with self.assertRaisesRegex(hotspot.HighImpactRecoveryRequired, "已经使用过"):
+            manager._reset_shared_access_with_authorization(dict(self.friendly), token, trace)
+        self.assertEqual(self.restart_ics.call_count, 1)
 
     def test_scheduled_repair_does_not_run_for_legacy_hosted_network_path(self):
         manager = HotspotManager()
@@ -428,38 +516,48 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertFalse(manager.ics_preflight_repaired)
         self.assertTrue(manager._ics_repair_pending)
 
-    def test_scheduled_repair_failure_is_nonfatal_and_requires_new_failed_probe(self):
+    def test_authorized_ics_reset_failure_is_reported_and_needs_fresh_probe_and_token(self):
         self.friendly[WFD4_ID]["status"] = "Disconnected"
         self.restart_ics.side_effect = HotspotError("预检失败")
         self.verify_band.return_value = "5"
         manager = HotspotManager()
         manager._ics_repair_pending = True
-        with patch.object(hotspot, "_ics_service_is_running", return_value=True):
-            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        first = HighImpactRecoveryAuthorization(HighImpactAction.RESET_SHARED_ACCESS)
+        with self.assertRaisesRegex(HotspotError, "已获授权重置.*预检失败.*热点未启动"):
+            manager.create_hotspot(
+                "LiteWifi-Test", "TestPass123", USB_ID, "5", recovery_authorization=first
+            )
 
         self.restart_ics.assert_called_once_with()
+        self.assertTrue(first.consumed)
         self.probe.assert_not_called()
-        self.assertEqual(len(FakeTetheringManager.created), 1)
+        self.assertEqual(FakeTetheringManager.created, [])
         self.assertFalse(manager.ics_preflight_repaired)
         self.assertTrue(manager._ics_repair_pending)
         self.assertTrue(manager._ics_preflight_done)
-        self.assertTrue(manager.is_running)
-        manager.stop_hotspot()
+        self.assertFalse(manager.is_running)
 
-        # 同一轮失败后的下一次启动不重复重置；只有后台再次失败才重新允许修复。
-        with patch.object(hotspot, "_ics_service_is_running", return_value=True):
-            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        # 同一轮失败后的下一次启动不重复重置，也不能把失败伪装成成功。
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5", recovery_authorization=first)
         self.assertEqual(self.restart_ics.call_count, 1)
         self.assertTrue(manager.is_running)
         manager.stop_hotspot()
 
+        # 新授权在尚未出现新的失败探测前同样不执行、不消耗。
+        second = HighImpactRecoveryAuthorization(HighImpactAction.RESET_SHARED_ACCESS)
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5", recovery_authorization=second)
+        self.assertEqual(self.restart_ics.call_count, 1)
+        self.assertFalse(second.consumed)
+        manager.stop_hotspot()
+
+        # 只有后台探测再次失败后，新授权才允许再重置一次。
         self.probe.return_value = False
         self.assertFalse(manager.probe_gateway_dns())
         self.assertFalse(manager._ics_preflight_done)
         self.restart_ics.side_effect = None
-        with patch.object(hotspot, "_ics_service_is_running", return_value=True):
-            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5", recovery_authorization=second)
         self.assertEqual(self.restart_ics.call_count, 2)
+        self.assertTrue(second.consumed)
         self.assertTrue(manager.ics_preflight_repaired)
         self.assertFalse(manager._ics_repair_pending)
         self.assertTrue(manager.is_running)
@@ -485,6 +583,7 @@ class HotspotManagerTests(unittest.TestCase):
             [
                 "preflight_checks", "5:prepare_band", "5:create_manager",
                 "5:configure_and_start", "5:verify_binding", "5:verify_actual_band",
+                "5:verify_sharing",
             ],
         )
         self.assertTrue(all(isinstance(entry["ms"], (int, float)) and entry["ms"] >= 0 for entry in record["stages"]))
@@ -511,10 +610,15 @@ class HotspotManagerTests(unittest.TestCase):
         record = json.loads(raw)
         self.assertEqual(record["outcome"], "success")
         self.assertEqual(record["band_verification"], "unverified")
+        self.assertEqual(record["binding_verification"], "confirmed")
+        self.assertEqual(record["sharing_verification"], "confirmed")
         self.assertFalse(record["fallback"])
         self.assertEqual(record["effective_band"], "5")
         self.assertEqual(manager.effective_band, "5")
         self.assertIsNone(manager.actual_band)
+        self.assertIs(manager.binding_state, VerificationState.CONFIRMED)
+        self.assertIs(manager.sharing_state, VerificationState.CONFIRMED)
+        self.assertIs(manager.band_state, VerificationState.UNCONFIRMED)
         self.assertEqual(self.verify_band.call_count, 1)
         self.assertEqual(self.prepare_driver.call_args_list, [call(USB_ID, "5")])
         self.assertTrue(manager.is_running)
@@ -725,18 +829,23 @@ class HotspotManagerTests(unittest.TestCase):
             manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "2.4")
         self.assertFalse(manager.is_running)
 
-    def test_fixed_band_keeps_hotspot_when_no_beacon_is_observed(self):
+    def test_fixed_band_without_observed_beacon_fails_and_cleans_up(self):
         self.verify_band.return_value = None
         manager = HotspotManager()
-        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        with self.assertRaisesRegex(HotspotError, "无法确认热点实际频段"):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
 
         tethering = FakeTetheringManager.instances[0]
         self.assertEqual(len(FakeTetheringManager.created), 1)
-        self.assertEqual([op[0] for op in tethering.operations], ["configure", "start"])
-        self.assertEqual(tethering.tethering_operational_state, TetheringOperationalState.ON)
-        self.assertTrue(manager.is_running)
-        self.assertEqual(manager.effective_band, "5")
+        self.assertEqual([op[0] for op in tethering.operations], ["configure", "start", "stop"])
+        self.assertEqual(tethering.tethering_operational_state, TetheringOperationalState.OFF)
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertIsNone(manager.effective_band)
         self.assertIsNone(manager.actual_band)
+        self.assertIsNone(manager.band_state)
+        self.assertIsNone(manager.binding_state)
+        self.assertIsNone(manager.sharing_state)
         self.assertIsNone(manager.fallback_from)
         self.assertIsNone(manager.fallback_reason)
         self.assertEqual(self.prepare_driver.call_args_list, [call(USB_ID, "5")])
@@ -990,7 +1099,7 @@ class HotspotManagerTests(unittest.TestCase):
             "5:verify_binding", "5:verify_actual_band", "5:cleanup_failed_attempt",
             "5:reload_driver",
             "5:retry:prepare_band", "5:retry:create_manager", "5:retry:configure_and_start",
-            "5:retry:verify_binding", "5:retry:verify_actual_band",
+            "5:retry:verify_binding", "5:retry:verify_actual_band", "5:retry:verify_sharing",
         ])
         self.assertEqual(record["band_reload_retries"], 1)
         self.assertTrue(record["driver_mode_changed"])
@@ -1059,15 +1168,19 @@ class HotspotManagerTests(unittest.TestCase):
             self.assertIsNone(getattr(manager, attribute), attribute)
         self.assertFalse(manager.is_running)
 
-    def test_only_one_wifi_adapter_means_no_independent_band_claim(self):
+    def test_fixed_band_without_second_scanner_cannot_claim_success(self):
         self.runtime.WiFiAdapter = SimpleNamespace(
             find_all_adapters_async=lambda: FakeOperation([self.usb_adapter])
         )
         manager = HotspotManager()
-        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        with self.assertRaisesRegex(HotspotError, "无法确认热点实际频段"):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
         self.verify_band.assert_not_called()
         self.assertIsNone(manager.actual_band)
-        self.assertTrue(manager.is_running)
+        self.assertIsNone(manager.band_state)
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertEqual(FakeTetheringManager.instances[0].tethering_operational_state, TetheringOperationalState.OFF)
 
     def test_failed_start_is_reported_and_not_marked_running(self):
         FakeTetheringManager.next_start_status = TetheringOperationStatus.WI_FI_DEVICE_OFF
@@ -1398,6 +1511,7 @@ class HotspotManagerTests(unittest.TestCase):
             self_manager.operations.append(("start",))
             # 真实驱动卡住时管理器状态仍报告 ON，停止接口随后也无响应。
             self_manager.tethering_operational_state = TetheringOperationalState.ON
+            FakeTetheringManager.status_hook(self_manager.adapter, True)
             return hanging
 
         FakeTetheringManager.next_stop_status = TetheringOperationStatus.WI_FI_DEVICE_OFF
@@ -1638,8 +1752,7 @@ class HotspotManagerTests(unittest.TestCase):
 
 
     def test_windows_wrong_adapter_binding_is_rejected_before_dns_and_scan(self):
-        self.friendly[WFD4_ID]["status"] = "Disconnected"
-        self.friendly[INTEL_WFD_ID]["status"] = "Up"
+        self.wrong_binding_on_start = True
         manager = HotspotManager()
         with self.assertRaises(HotspotError) as caught:
             manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
@@ -1657,8 +1770,7 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertIsNone(manager._tethering_manager)
 
     def test_preferred_band_reports_wrong_adapter_for_both_attempts_not_scan_timeout(self):
-        self.friendly[WFD4_ID]["status"] = "Disconnected"
-        self.friendly[INTEL_WFD_ID]["status"] = "Up"
+        self.wrong_binding_on_start = True
         manager = HotspotManager()
         with self.assertRaises(HotspotError) as caught:
             manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "auto")
@@ -1677,7 +1789,6 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertFalse(manager.pending_cleanup)
 
     def test_selected_usb_wfd_ownership_passes_and_reaches_independent_scan(self):
-        self.friendly[WFD4_ID]["status"] = "Up"
         self.verify_band.return_value = "5"
         manager = HotspotManager()
         manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
@@ -1694,7 +1805,7 @@ class HotspotManagerTests(unittest.TestCase):
             patch.object(manager, "_create_legacy_hotspot") as launch,
         ):
             manager.create_hotspot(
-                "LiteWifi-Test", "TestPass123", USB_ID, "auto", ssid_24="LiteWifi-2.4"
+                "LiteWifi-Test", "TestPass123", USB_ID, "2.4", ssid_24="LiteWifi-2.4"
             )
             launch.assert_called_once()
             args = launch.call_args.args
@@ -1703,7 +1814,7 @@ class HotspotManagerTests(unittest.TestCase):
             self.assertEqual(set(args[2]), {USB_ID, INTEL_ID})
             self.assertIs(args[3], self.friendly)
             self.assertEqual(args[4:11], (
-                USB_ID, INTEL_ID, INTEL_ID, "LiteWifi-Test", "LiteWifi-2.4", "auto", "TestPass123"
+                USB_ID, INTEL_ID, INTEL_ID, "LiteWifi-Test", "LiteWifi-2.4", "2.4", "TestPass123"
             ))
         self.assertEqual(FakeTetheringManager.created, [])
         self.assertFalse(manager.is_running)
@@ -1719,7 +1830,7 @@ class HotspotManagerTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(HotspotError, "暂不支持自定义热点 MAC"):
                 manager.create_hotspot(
-                    "LiteWifi-Test", "TestPass123", USB_ID, "auto",
+                    "LiteWifi-Test", "TestPass123", USB_ID, "2.4",
                     custom_mac="02:1a:2b:3c:4d:5e",
                 )
             launch.assert_not_called()
@@ -1727,10 +1838,10 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertFalse(manager.is_running)
 
 
-    def test_missing_usb_wfd_for_5ghz_triggers_single_wlan_restart_then_uses_winrt(self):
+    def test_missing_usb_wfd_for_5ghz_with_explicit_authorization_restarts_once_then_uses_winrt(self):
         missing_friendly = {key: value for key, value in self.friendly.items() if key not in (WFD3_ID, WFD4_ID)}
         with (
-            patch.object(hotspot, "_query_net_adapters", return_value=missing_friendly),
+            patch.object(hotspot, "_query_net_adapters", side_effect=lambda: healthy_inventory(dict(missing_friendly))),
             patch.object(hotspot, "_is_legacy_only_adapter", return_value=True),
             patch.object(hosted_network, "restart_wlan_service") as restart,
         ):
@@ -1741,8 +1852,12 @@ class HotspotManagerTests(unittest.TestCase):
             self.wait_adapter.return_value = self.usb_adapter
             self.verify_band.return_value = "5"
             manager = HotspotManager()
-            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+            authorization = HighImpactRecoveryAuthorization(HighImpactAction.RESTART_WLAN_SERVICE)
+            manager.create_hotspot(
+                "LiteWifi-Test", "TestPass123", USB_ID, "5", recovery_authorization=authorization
+            )
         restart.assert_called_once_with()
+        self.assertTrue(authorization.consumed)
         self.wait_adapter.assert_called_once()
         self.assertEqual(FakeTetheringManager.created[0][1], self.usb_adapter.network_adapter)
         self.assertEqual(FakeTetheringManager.instances[0].access_point.band, TetheringWiFiBand.FIVE_GIGAHERTZ)
@@ -1750,19 +1865,26 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertFalse(manager.legacy_mode)
         self.verify_band.assert_called_once_with("LiteWifi-Test", INTEL_ID)
 
-    def test_failed_wlan_restart_falls_back_to_legacy_only_for_auto(self):
+    def test_authorized_wlan_restart_failure_is_reported_without_legacy_fallback(self):
         missing_friendly = {key: value for key, value in self.friendly.items() if key not in (WFD3_ID, WFD4_ID)}
         manager = HotspotManager()
+        authorization = HighImpactRecoveryAuthorization(HighImpactAction.RESTART_WLAN_SERVICE)
         with (
-            patch.object(hotspot, "_query_net_adapters", return_value=missing_friendly),
+            patch.object(hotspot, "_query_net_adapters", return_value=healthy_inventory(missing_friendly)),
             patch.object(hotspot, "_is_legacy_only_adapter", return_value=True),
             patch.object(hosted_network, "restart_wlan_service", side_effect=hosted_network.HostedNetworkError("模拟服务重启失败")) as restart,
             patch.object(manager, "_create_legacy_hotspot") as launch,
         ):
-            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "auto", ssid_24="LiteWifi-2.4")
+            with self.assertRaisesRegex(HotspotError, "已获授权重启.*模拟服务重启失败"):
+                manager.create_hotspot(
+                    "LiteWifi-Test", "TestPass123", USB_ID, "auto", ssid_24="LiteWifi-2.4",
+                    recovery_authorization=authorization,
+                )
         restart.assert_called_once_with()
-        launch.assert_called_once()
+        self.assertTrue(authorization.consumed)
+        launch.assert_not_called()
         self.assertEqual(FakeTetheringManager.created, [])
+        self.assertFalse(manager.is_running)
 
     def test_fixed_2_4_legacy_does_not_restart_wlan_service(self):
         missing_friendly = {key: value for key, value in self.friendly.items() if key not in (WFD3_ID, WFD4_ID)}
@@ -1962,6 +2084,10 @@ class HotspotManagerTests(unittest.TestCase):
         restart.assert_called_once_with(USB_ID)
         self.assertEqual(manager.driver_repair_budget.used, 1)
         self.assertFalse(manager.is_running)
+        records = recovery.RecoveryRecordStore(self.recovery_path).load()
+        self.assertEqual(len(records), 1)
+        self.assertEqual((records[0].original_value, records[0].intended_value), (1, 2))
+        self.assertIn("恢复记录已保留", str(caught.exception))
 
     def test_health_assessment_rejects_each_missing_or_broken_signal(self):
         def assess(change=None):
@@ -2010,6 +2136,411 @@ class HotspotManagerTests(unittest.TestCase):
         self.assertEqual(manager.driver_repair_budget.used, 0)
         self.assertFalse(manager.is_running)
 
+    def test_l13_m0_missing_wfd_does_not_restart_wlan_service_without_authorization(self):
+        missing = {guid: info for guid, info in self.friendly.items() if guid not in (WFD3_ID, WFD4_ID)}
+        manager = HotspotManager()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hotspot, "_query_net_adapters", return_value=missing))
+            stack.enter_context(patch.object(hotspot, "_is_legacy_only_adapter", return_value=True))
+            restart = stack.enter_context(patch.object(hosted_network, "restart_wlan_service"))
+            legacy = stack.enter_context(patch.object(manager, "_create_legacy_hotspot"))
+            with self.assertRaises(HotspotError) as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "auto")
+        restart.assert_not_called()
+        legacy.assert_not_called()
+        self.assertIn("授权", str(caught.exception))
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertEqual(FakeTetheringManager.created, [])
+
+    def test_l13_m0_dns_failure_does_not_trigger_automatic_ics_reset_on_next_start(self):
+        self.friendly[WFD4_ID]["status"] = "Disconnected"
+        self.verify_band.return_value = "5"
+        manager = HotspotManager()
+        manager._ics_repair_pending = True
+        manager._ics_preflight_done = False
+        with patch.object(hotspot, "_ics_service_is_running", return_value=True) as service_check:
+            try:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+            except HotspotError:
+                # M2 may reject an unverified endpoint; either way the start reached
+                # the WinRT control path without resetting SharedAccess.
+                pass
+        self.restart_ics.assert_not_called()
+        service_check.assert_not_called()
+        self.assertFalse(manager.ics_preflight_repaired)
+        self.assertEqual(len(FakeTetheringManager.created), 1)
+
+    def test_l13_m0_existing_active_hotspot_is_reported_not_taken_over(self):
+        self.friendly[WFD4_ID]["status"] = "Up"
+        manager = HotspotManager()
+        with patch.object(hosted_network, "stop_hosted_network") as stop_legacy:
+            with self.assertRaisesRegex(HotspotError, "外部|已有.*热点"):
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertEqual(FakeTetheringManager.created, [])
+        self.assertEqual(FakeTetheringManager.instances, [])
+        stop_legacy.assert_not_called()
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+
+    def test_l13_m1_unknown_adapter_snapshot_blocks_before_any_start_action(self):
+        manager = HotspotManager()
+        with patch.object(hotspot, "_query_net_adapters", return_value={}), \
+             patch.object(hosted_network, "stop_hosted_network") as stop_legacy:
+            with self.assertRaisesRegex(HotspotError, "无法读取网络适配器状态|无法确认"):
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertEqual(FakeTetheringManager.created, [])
+        stop_legacy.assert_not_called()
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+
+    def test_l13_m0_unverified_active_endpoint_never_becomes_running(self):
+        self.friendly[WFD4_ID]["status"] = "Disconnected"
+        self.verify_band.return_value = None
+        manager = HotspotManager()
+        with self.assertRaisesRegex(HotspotError, "无法确认|未能确认|未确认|没有.*活动"):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertIsNone(manager.adapter_id)
+
+    def test_confirmed_start_records_all_three_verification_states_and_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "startup.jsonl")
+            manager = HotspotManager(trace_path=path)
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+            with open(path, encoding="utf-8") as stream:
+                raw = stream.read()
+        self.assertTrue(manager.is_running)
+        self.assertIs(manager.binding_state, VerificationState.CONFIRMED)
+        self.assertIs(manager.sharing_state, VerificationState.CONFIRMED)
+        self.assertIs(manager.band_state, VerificationState.CONFIRMED)
+        self.assertEqual(manager.actual_band, "5")
+        self.verify_band.assert_called_once()
+        self.observe_sharing.assert_called_once()
+        record = json.loads(raw)
+        self.assertEqual(record["outcome"], "success")
+        self.assertEqual(record["binding_verification"], "confirmed")
+        self.assertEqual(record["sharing_verification"], "confirmed")
+        self.assertEqual(record["band_verification"], "confirmed")
+        stages = [entry["stage"] for entry in record["stages"]]
+        self.assertIn("5:verify_binding", stages)
+        self.assertIn("5:verify_actual_band", stages)
+        self.assertIn("5:verify_sharing", stages)
+        for secret in ("LiteWifi-Test", "TestPass123", USB_ID):
+            self.assertNotIn(secret, raw)
+
+    def test_auto_band_without_measurement_is_running_but_only_band_is_unconfirmed(self):
+        self.verify_band.return_value = None
+        manager = HotspotManager()
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "auto")
+        self.assertTrue(manager.is_running)
+        self.assertIs(manager.binding_state, VerificationState.CONFIRMED)
+        self.assertIs(manager.sharing_state, VerificationState.CONFIRMED)
+        self.assertIs(manager.band_state, VerificationState.UNCONFIRMED)
+        self.assertEqual(manager.effective_band, "5")
+        self.assertIsNone(manager.actual_band)
+        self.verify_band.assert_called_once()
+        self.observe_sharing.assert_called_once()
+
+    def test_unconfirmed_sharing_fails_start_cleans_up_and_never_claims_success(self):
+        self.observe_sharing.return_value = VerificationState.UNCONFIRMED
+        manager = HotspotManager()
+        with self.assertRaisesRegex(HotspotError, "未能确认互联网共享已生效"):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertIsNone(manager.binding_state)
+        self.assertIsNone(manager.sharing_state)
+        self.assertIsNone(manager.band_state)
+        self.assertIsNone(manager.adapter_id)
+        self.assertIsNone(manager.actual_band)
+        self.assertEqual(len(FakeTetheringManager.created), 1)
+        self.assertEqual(
+            [op[0] for op in FakeTetheringManager.instances[0].operations],
+            ["configure", "start", "stop"],
+        )
+        self.assertEqual(FakeTetheringManager.instances[0].tethering_operational_state, TetheringOperationalState.OFF)
+        self.assertEqual(self.verify_band.call_count, 1)
+        self.assertEqual(self.observe_sharing.call_count, 1)
+
+    def test_measured_band_mismatch_fails_before_sharing_is_claimed_or_observed(self):
+        self.verify_band.return_value = "2.4"
+        manager = HotspotManager()
+        with self.assertRaises(ObservedBandMismatch):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.observe_sharing.assert_not_called()
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertIsNone(manager.binding_state)
+        self.assertIsNone(manager.sharing_state)
+        self.assertIsNone(manager.band_state)
+        self.assertEqual(FakeTetheringManager.instances[0].tethering_operational_state, TetheringOperationalState.OFF)
+
+    def test_unknown_wfd_parent_fails_binding_cleans_up_and_skips_scan_and_sharing(self):
+        original_hook = FakeTetheringManager.status_hook
+        def forget_parent_on_start(adapter, active):
+            original_hook(adapter, active)
+            if active and str(adapter.network_adapter_id).lower() == USB_ID:
+                self.friendly[WFD4_ID]["parent_device_id"] = ""
+        FakeTetheringManager.status_hook = forget_parent_on_start
+        manager = HotspotManager()
+        with self.assertRaisesRegex(HotspotError, "无法确认热点实际绑定"):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertEqual(
+            [op[0] for op in FakeTetheringManager.instances[0].operations],
+            ["configure", "start", "stop"],
+        )
+        self.assertEqual(FakeTetheringManager.instances[0].tethering_operational_state, TetheringOperationalState.OFF)
+        self.verify_band.assert_not_called()
+        self.observe_sharing.assert_not_called()
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertIsNone(manager.binding_state)
+        self.assertIsNone(manager.sharing_state)
+        self.assertIsNone(manager.band_state)
+
+    def test_fixed_2_4_without_measurement_fails_cleans_up_and_skips_sharing(self):
+        self.verify_band.return_value = None
+        manager = HotspotManager()
+        with self.assertRaisesRegex(HotspotError, "无法确认热点实际频段"):
+            manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "2.4")
+        self.verify_band.assert_called_once()
+        self.observe_sharing.assert_not_called()
+        self.assertEqual(
+            [op[0] for op in FakeTetheringManager.instances[0].operations],
+            ["configure", "start", "stop"],
+        )
+        self.assertEqual(FakeTetheringManager.instances[0].tethering_operational_state, TetheringOperationalState.OFF)
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertIsNone(manager.binding_state)
+        self.assertIsNone(manager.sharing_state)
+        self.assertIsNone(manager.band_state)
+
+    def test_stopping_confirmed_hotspot_clears_all_verification_states(self):
+        manager = HotspotManager()
+        manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        self.assertIsNotNone(manager.binding_state)
+        self.assertIsNotNone(manager.sharing_state)
+        self.assertIsNotNone(manager.band_state)
+        manager.stop_hotspot()
+        self.assertFalse(manager.is_running)
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertIsNone(manager.binding_state)
+        self.assertIsNone(manager.sharing_state)
+        self.assertIsNone(manager.band_state)
+
+    def test_l13_m0_failed_driver_rollback_is_not_reported_as_restored(self):
+        entry = hotspot._ChannelModeEntry("0015", 1, 1)
+        manager = HotspotManager()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(hotspot, "_prepare_driver_band", self.real_prepare_driver_band))
+            stack.enter_context(patch.object(hotspot, "_query_net_adapters", return_value=healthy_inventory(self.friendly)))
+            stack.enter_context(patch.object(hotspot, "_find_channel_mode_entry", return_value=entry))
+            write = stack.enter_context(patch.object(hotspot, "_write_channel_mode", side_effect=[None, OSError("拒绝写入")]))
+            restart = stack.enter_context(patch.object(hotspot, "_restart_net_adapter", side_effect=HotspotError("重启失败")))
+            with self.assertRaises(HotspotError) as caught:
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        message = str(caught.exception)
+        self.assertNotIn("已写回原驱动模式值", message)
+        self.assertRegex(message, "未.*写回|写回.*失败|恢复.*失败|尚未恢复|未能恢复")
+        self.assertEqual(write.call_count, 2)
+        restart.assert_called_once_with(USB_ID)
+        self.assertEqual(manager.driver_repair_budget.used, 1)
+        self.assertFalse(manager.is_running)
+
+    def test_l13_m0_fixed_band_requires_actual_measurement(self):
+        for requested in ("5", "2.4"):
+            with self.subTest(requested=requested):
+                with self.assertRaisesRegex(HotspotError, "无法确认|未能确认|未确认|无法验证|未能验证|没有.*扫描|无法.*实测|未能.*实测"):
+                    hotspot._check_observed_band(requested, None)
+
+
+    def _pending_recovery_record(self, **overrides):
+        values = {
+            "kind": recovery.KIND_CHANNEL_MODE, "adapter_guid": USB_ID, "registry_subkey": "0015",
+            "original_exists": True, "original_value": 1, "original_value_type": 1,
+            "intended_value": 2, "intended_value_type": 1,
+        }
+        values.update(overrides)
+        record = recovery.new_recovery_record(**values)
+        recovery.RecoveryRecordStore(self.recovery_path).upsert(record)
+        return record
+
+    def test_l13_m3_corrupt_recovery_record_blocks_start_before_any_device_action(self):
+        os.makedirs(os.path.dirname(self.recovery_path), exist_ok=True)
+        with open(self.recovery_path, "w", encoding="utf-8") as stream:
+            stream.write("{broken")
+        manager = HotspotManager()
+        with patch.object(hotspot, "_write_channel_mode") as write, patch.object(hotspot, "_restart_net_adapter") as restart:
+            with self.assertRaisesRegex(HotspotError, "无法读取未完成的驱动恢复记录"):
+                manager.create_hotspot("LiteWifi-Test", "TestPass123", USB_ID, "5")
+        write.assert_not_called()
+        restart.assert_not_called()
+        self.assertEqual(FakeTetheringManager.created, [])
+        self.assertEqual(manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        with open(self.recovery_path, encoding="utf-8") as stream:
+            self.assertEqual(stream.read(), "{broken")
+
+    def test_l13_m3_pending_channel_mode_is_restored_before_start_and_record_resolved(self):
+        record = self._pending_recovery_record()
+        manager = HotspotManager()
+        laps = []
+        trace = SimpleNamespace(lap=lambda name: laps.append(name))
+        current = hotspot._ChannelModeEntry("0015", 2, 1)
+        original = hotspot._ChannelModeEntry("0015", 1, 1)
+        with patch.object(hotspot, "_find_channel_mode_entry", side_effect=[current, original]) as find, \
+                patch.object(hotspot, "_write_channel_mode") as write, \
+                patch.object(hotspot, "_restart_net_adapter") as restart:
+            restored = manager._recover_pending_driver_records(
+                USB_ID, healthy_inventory(self.friendly), trace
+            )
+        self.assertTrue(restored)
+        self.assertEqual(find.call_count, 2)
+        write.assert_called_once_with(current, 1)
+        restart.assert_called_once_with(USB_ID)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), ())
+        self.assertEqual(laps, ["recover_driver_record"])
+        self.assertNotIn("TestPass123", str(record.to_dict()))
+
+    def test_l13_m3_mismatched_channel_mode_keeps_record_and_never_overwrites(self):
+        record = self._pending_recovery_record()
+        manager = HotspotManager()
+        trace = SimpleNamespace(lap=lambda name: None)
+        unexpected = hotspot._ChannelModeEntry("0015", 3, 1)
+        with patch.object(hotspot, "_find_channel_mode_entry", return_value=unexpected), \
+                patch.object(hotspot, "_write_channel_mode") as write, \
+                patch.object(hotspot, "_restart_net_adapter") as restart:
+            with self.assertRaisesRegex(HotspotError, "不一致"):
+                manager._recover_pending_driver_records(USB_ID, healthy_inventory(self.friendly), trace)
+        write.assert_not_called()
+        restart.assert_not_called()
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), (record,))
+
+    def test_l13_m3_unhealthy_adapter_does_not_auto_recover_pending_driver_record(self):
+        record = self._pending_recovery_record()
+        self.friendly[USB_ID]["mac_address"] = "00-00-00-00-00-00"
+        manager = HotspotManager()
+        trace = SimpleNamespace(lap=lambda name: None)
+        with patch.object(hotspot, "_find_channel_mode_entry") as find, \
+                patch.object(hotspot, "_write_channel_mode") as write, \
+                patch.object(hotspot, "_restart_net_adapter") as restart:
+            with self.assertRaisesRegex(HotspotError, "不适合自动恢复"):
+                manager._recover_pending_driver_records(USB_ID, healthy_inventory(self.friendly), trace)
+        find.assert_not_called()
+        write.assert_not_called()
+        restart.assert_not_called()
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), (record,))
+
+    def test_l13_m3_pending_network_address_is_removed_and_reloaded_to_restore(self):
+        record = self._pending_recovery_record(
+            kind=recovery.KIND_NETWORK_ADDRESS,
+            original_exists=False, original_value=None, original_value_type=None,
+            intended_value="021A2B3C4D5E",
+        )
+        manager = HotspotManager()
+        laps = []
+        trace = SimpleNamespace(lap=lambda name: laps.append(name))
+        written = hotspot._AdapterMacBackup(USB_ID, "0015", True, "021A2B3C4D5E", 1)
+        original = hotspot._AdapterMacBackup(USB_ID, "0015", False)
+        with patch.object(hotspot, "_find_adapter_driver_subkey", return_value="0015"), \
+                patch.object(hotspot, "_read_network_address_backup", side_effect=[written, original]) as read, \
+                patch.object(hotspot, "_delete_network_address_value") as delete, \
+                patch.object(hotspot, "_restart_net_adapter") as restart:
+            restored = manager._recover_pending_driver_records(
+                USB_ID, healthy_inventory(self.friendly), trace
+            )
+        self.assertTrue(restored)
+        self.assertEqual(read.call_count, 2)
+        delete.assert_called_once_with("0015")
+        restart.assert_called_once_with(USB_ID)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), ())
+        self.assertEqual(laps, ["recover_driver_record"])
+        self.assertEqual(record.kind, recovery.KIND_NETWORK_ADDRESS)
+
+    def test_l13_m3_pending_channel_mode_with_original_value_still_reloads_before_resolving(self):
+        record = self._pending_recovery_record()
+        manager = HotspotManager()
+        laps = []
+        trace = SimpleNamespace(lap=lambda name: laps.append(name))
+        original = hotspot._ChannelModeEntry("0015", 1, 1)
+        with patch.object(hotspot, "_find_channel_mode_entry", return_value=original), \
+                patch.object(hotspot, "_write_channel_mode") as write, \
+                patch.object(hotspot, "_restart_net_adapter") as restart:
+            restored = manager._recover_pending_driver_records(
+                USB_ID, healthy_inventory(self.friendly), trace
+            )
+        self.assertTrue(restored)
+        write.assert_not_called()
+        restart.assert_called_once_with(USB_ID)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), ())
+        self.assertEqual(laps, ["recover_driver_record"])
+        self.assertEqual(record.kind, recovery.KIND_CHANNEL_MODE)
+
+    def test_l13_m3_pending_channel_mode_reload_failure_keeps_record(self):
+        record = self._pending_recovery_record()
+        manager = HotspotManager()
+        trace = SimpleNamespace(lap=lambda name: None)
+        original = hotspot._ChannelModeEntry("0015", 1, 1)
+        with patch.object(hotspot, "_find_channel_mode_entry", return_value=original), \
+                patch.object(hotspot, "_write_channel_mode") as write, \
+                patch.object(hotspot, "_restart_net_adapter", side_effect=HotspotError("重启失败")) as restart:
+            with self.assertRaises(HotspotError) as caught:
+                manager._recover_pending_driver_records(USB_ID, healthy_inventory(self.friendly), trace)
+        self.assertIn("重新加载网卡失败", str(caught.exception))
+        self.assertIn("恢复记录已保留", str(caught.exception))
+        write.assert_not_called()
+        restart.assert_called_once_with(USB_ID)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), (record,))
+
+    def test_l13_m3_pending_network_address_with_original_value_still_reloads_before_resolving(self):
+        record = self._pending_recovery_record(
+            kind=recovery.KIND_NETWORK_ADDRESS,
+            original_exists=False, original_value=None, original_value_type=None,
+            intended_value="021A2B3C4D5E",
+        )
+        manager = HotspotManager()
+        laps = []
+        trace = SimpleNamespace(lap=lambda name: laps.append(name))
+        original = hotspot._AdapterMacBackup(USB_ID, "0015", False)
+        with patch.object(hotspot, "_find_adapter_driver_subkey", return_value="0015"), \
+                patch.object(hotspot, "_read_network_address_backup", return_value=original) as read, \
+                patch.object(hotspot, "_delete_network_address_value") as delete, \
+                patch.object(hotspot, "_restart_net_adapter") as restart:
+            restored = manager._recover_pending_driver_records(
+                USB_ID, healthy_inventory(self.friendly), trace
+            )
+        self.assertTrue(restored)
+        read.assert_called_once_with(USB_ID, "0015")
+        delete.assert_not_called()
+        restart.assert_called_once_with(USB_ID)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), ())
+        self.assertEqual(laps, ["recover_driver_record"])
+        self.assertEqual(record.kind, recovery.KIND_NETWORK_ADDRESS)
+
+    def test_l13_m3_pending_network_address_reload_failure_keeps_record(self):
+        record = self._pending_recovery_record(
+            kind=recovery.KIND_NETWORK_ADDRESS,
+            original_exists=False, original_value=None, original_value_type=None,
+            intended_value="021A2B3C4D5E",
+        )
+        manager = HotspotManager()
+        trace = SimpleNamespace(lap=lambda name: None)
+        original = hotspot._AdapterMacBackup(USB_ID, "0015", False)
+        with patch.object(hotspot, "_find_adapter_driver_subkey", return_value="0015"), \
+                patch.object(hotspot, "_read_network_address_backup", return_value=original), \
+                patch.object(hotspot, "_delete_network_address_value") as delete, \
+                patch.object(hotspot, "_restart_net_adapter", side_effect=HotspotError("重启失败")) as restart:
+            with self.assertRaises(HotspotError) as caught:
+                manager._recover_pending_driver_records(USB_ID, healthy_inventory(self.friendly), trace)
+        self.assertIn("重新加载网卡失败", str(caught.exception))
+        self.assertIn("恢复记录已保留", str(caught.exception))
+        delete.assert_not_called()
+        restart.assert_called_once_with(USB_ID)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), (record,))
+
+
 class LegacyHotspotTests(unittest.TestCase):
     HOSTED_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
     SSID = "LegacyHotspot"
@@ -2032,6 +2563,12 @@ class LegacyHotspotTests(unittest.TestCase):
         self.events = []
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(hotspot, "_LEGACY_HOSTED_NETWORK_ENABLED", True))
+        self.recovery_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.recovery_dir.cleanup)
+        self.stack.enter_context(patch.object(
+            hotspot, "_recovery_records_path", return_value=os.path.join(self.recovery_dir.name, "records.json"),
+        ))
 
         def patch_attr(target, name, **kwargs):
             return self.stack.enter_context(patch.object(target, name, **kwargs))
@@ -2076,6 +2613,9 @@ class LegacyHotspotTests(unittest.TestCase):
         self.verify.assert_called_once_with(self.SSID_24, INTEL_ID)
         self.assertTrue(self.manager.is_running)
         self.assertTrue(self.manager.legacy_mode)
+        self.assertIs(self.manager.binding_state, VerificationState.UNCONFIRMED)
+        self.assertIs(self.manager.sharing_state, VerificationState.CONFIRMED)
+        self.assertIs(self.manager.band_state, VerificationState.CONFIRMED)
         self.assertEqual(self.manager.ssid, self.SSID_24)
         self.assertEqual(self.manager.effective_band, "2.4")
         self.assertEqual(self.manager.actual_band, "2.4")
@@ -2095,6 +2635,94 @@ class LegacyHotspotTests(unittest.TestCase):
         self.assertIsNone(self.manager.band)
         self.assertIsNone(self.manager.actual_band)
         self.assertIsNone(self.manager.effective_band)
+        self.assertIsNone(self.manager.binding_state)
+        self.assertIsNone(self.manager.sharing_state)
+        self.assertIsNone(self.manager.band_state)
+
+    def test_legacy_auto_without_beacon_is_running_with_unconfirmed_band_only(self):
+        self.verify.return_value = None
+        self._launch(band_key="auto")
+        self.assertTrue(self.manager.is_running)
+        self.assertIs(self.manager.binding_state, VerificationState.UNCONFIRMED)
+        self.assertIs(self.manager.sharing_state, VerificationState.CONFIRMED)
+        self.assertIs(self.manager.band_state, VerificationState.UNCONFIRMED)
+        self.assertEqual(self.manager.effective_band, "2.4")
+        self.assertIsNone(self.manager.actual_band)
+        self.verify.assert_called_once_with(self.SSID_24, INTEL_ID)
+
+    def test_legacy_fixed_2_4_without_beacon_fails_and_cleans_up(self):
+        self.verify.return_value = None
+        with self.assertRaisesRegex(HotspotError, "无法确认热点实际频段"):
+            self._launch(band_key="2.4")
+        self.verify.assert_called_once_with(self.SSID_24, INTEL_ID)
+        self.unbind.assert_called_once_with([self.HOSTED_ID, INTEL_ID])
+        self.stop_hosted.assert_called_once_with()
+        self.enable.assert_called_once_with(INTEL_ID)
+        self.assertFalse(self.manager.is_running)
+        self.assertFalse(self.manager.pending_cleanup)
+        # 私有方法由公共入口驱动时负责回到 STOPPED；这里只核对资源已释放。
+        self.assertIsNone(self.manager.binding_state)
+        self.assertIsNone(self.manager.sharing_state)
+        self.assertIsNone(self.manager.band_state)
+        self.assertIsNone(self.manager._legacy_session)
+
+    def _use_public_legacy_runtime(self):
+        self.runtime = SimpleNamespace(
+            AsyncStatus=AsyncStatus,
+            TetheringCapability=TetheringCapability,
+            NetworkInformation=SimpleNamespace(get_internet_connection_profile=lambda: self.profile),
+            NetworkOperatorTetheringManager=SimpleNamespace(
+                get_tethering_capability_from_connection_profile=lambda profile: TetheringCapability.ENABLED
+            ),
+            WiFiAdapter=SimpleNamespace(
+                find_all_adapters_async=lambda: FakeOperation([wifi_adapter(USB_ID), wifi_adapter(INTEL_ID)])
+            ),
+        )
+        self.stack.enter_context(patch.object(hotspot, "_runtime", self.runtime))
+        self.stack.enter_context(patch.object(hotspot, "_is_legacy_only_adapter", return_value=True))
+
+    def test_public_legacy_fixed_2_4_without_beacon_ends_stopped_and_releases_resources(self):
+        self._use_public_legacy_runtime()
+        self.verify.return_value = None
+        with self.assertRaisesRegex(HotspotError, "无法确认热点实际频段"):
+            self.manager.create_hotspot(
+                self.SSID, self.PASSPHRASE, USB_ID, "2.4", ssid_24=self.SSID_24
+            )
+        self.verify.assert_called_once_with(self.SSID_24, INTEL_ID)
+        self.unbind.assert_called_once_with([self.HOSTED_ID, INTEL_ID])
+        self.stop_hosted.assert_called_once_with()
+        self.enable.assert_called_once_with(INTEL_ID)
+        self.assertFalse(self.manager.is_running)
+        self.assertFalse(self.manager.pending_cleanup)
+        self.assertEqual(self.manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+        self.assertIsNone(self.manager.binding_state)
+        self.assertIsNone(self.manager.sharing_state)
+        self.assertIsNone(self.manager.band_state)
+        self.assertIsNone(self.manager._legacy_session)
+
+    def test_public_legacy_start_trace_reports_binding_unconfirmed_and_measured_band(self):
+        self._use_public_legacy_runtime()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "startup.jsonl")
+            self.manager = HotspotManager(trace_path=path)
+            self.manager.create_hotspot(
+                self.SSID, self.PASSPHRASE, USB_ID, "2.4", ssid_24=self.SSID_24
+            )
+            with open(path, encoding="utf-8") as stream:
+                raw = stream.read()
+        self.assertTrue(self.manager.is_running)
+        self.assertTrue(self.manager.legacy_mode)
+        self.assertIs(self.manager.binding_state, VerificationState.UNCONFIRMED)
+        self.assertIs(self.manager.sharing_state, VerificationState.CONFIRMED)
+        self.assertIs(self.manager.band_state, VerificationState.CONFIRMED)
+        record = json.loads(raw)
+        self.assertEqual(record["outcome"], "success")
+        self.assertEqual(record["mode"], "legacy")
+        self.assertEqual(record["binding_verification"], "unconfirmed")
+        self.assertEqual(record["sharing_verification"], "confirmed")
+        self.assertEqual(record["band_verification"], "confirmed")
+        for secret in (self.SSID, self.SSID_24, self.PASSPHRASE, USB_ID):
+            self.assertNotIn(secret, raw)
 
     def test_fixed_5ghz_is_rejected_without_touching_hardware(self):
         with self.assertRaisesRegex(HotspotError, "只支持 2.4 GHz"):
@@ -2155,6 +2783,47 @@ class LegacyHotspotTests(unittest.TestCase):
         self.assertIsNone(self.manager._legacy_session)
 
 
+    def test_l13_m0_existing_legacy_hosted_hotspot_is_not_stopped(self):
+        with patch.object(hotspot, "_hosted_virtual_adapter_guid", return_value="existing-hosted"):
+            with self.assertRaisesRegex(HotspotError, "旧式|外部|已有"):
+                self._launch()
+        self.stop_hosted.assert_not_called()
+        self.assertEqual(self.events, [])
+        self.assertFalse(self.manager.is_running)
+
+    def test_l13_m0_legacy_cleanup_exception_keeps_cleanup_pending(self):
+        self.bind.side_effect = hosted_network.HostedNetworkError("模拟绑定失败")
+        self.stop_hosted.side_effect = hosted_network.HostedNetworkError("模拟停止失败")
+        with self.assertRaises(Exception) as caught:
+            self._launch()
+        self.assertIn("请再点击一次“关闭热点”", str(caught.exception))
+        self.assertTrue(self.manager.pending_cleanup)
+        self.assertEqual(self.manager.lifecycle_state, hotspot.HotspotLifecycleState.CLEANUP_PENDING)
+        self.assertTrue(self.manager.legacy_mode)
+        self.assertIsNotNone(self.manager._legacy_session)
+
+
+    def test_l13_m3_legacy_stop_failure_can_retry_cleanup_and_finish_stopped(self):
+        self.bind.side_effect = hosted_network.HostedNetworkError("模拟绑定失败")
+        self.stop_hosted.side_effect = [hosted_network.HostedNetworkError("模拟停止失败"), 0]
+        with self.assertRaisesRegex(Exception, "请再点击一次“关闭热点”"):
+            self._launch()
+        self.assertEqual(self.manager.lifecycle_state, hotspot.HotspotLifecycleState.CLEANUP_PENDING)
+        self.assertTrue(self.manager.pending_cleanup)
+        self.assertTrue(self.manager.legacy_mode)
+        self.stop_hosted.assert_called_once_with()
+        self.enable.assert_called_once_with(INTEL_ID)
+
+        self.manager.stop_hotspot()
+        self.assertEqual(self.stop_hosted.call_count, 2)
+        self.assertEqual(self.enable.call_count, 1)
+        self.assertFalse(self.manager.is_running)
+        self.assertFalse(self.manager.pending_cleanup)
+        self.assertFalse(self.manager.legacy_mode)
+        self.assertIsNone(self.manager._legacy_session)
+        self.assertEqual(self.manager.lifecycle_state, hotspot.HotspotLifecycleState.STOPPED)
+
+
 class MacNormalizationTests(unittest.TestCase):
     def test_valid_mac_formats_are_normalized_for_hotspot_network_driver(self):
         for raw in ("02:1a:2b:3c:4d:5e", "02-1A-2B-3C-4D-5E", "021A2B3C4D5E", "  02:1a-2B:3c-4D:5e  "):
@@ -2210,10 +2879,37 @@ class MacNormalizationTests(unittest.TestCase):
         )
 
 
+class LegacyHostedDisabledByDefaultTests(unittest.TestCase):
+    def test_default_is_disabled_and_launch_refuses_before_any_system_action(self):
+        self.assertFalse(hotspot._LEGACY_HOSTED_NETWORK_ENABLED)
+        manager = HotspotManager()
+        with patch.object(hotspot, "_query_net_adapters") as query, \
+             patch.object(hosted_network, "set_hosted_network") as configure, \
+             patch.object(hosted_network, "bind_ics") as bind, \
+             patch.object(hosted_network, "disable_adapter") as disable:
+            with self.assertRaisesRegex(HotspotError, "旧式承载网络兼容模式默认停用"):
+                manager._create_legacy_hotspot(
+                    None, None, {}, {}, USB_ID, INTEL_ID, None, "Legacy", None, "2.4", "LegacyPass123",
+                )
+        query.assert_not_called()
+        configure.assert_not_called()
+        bind.assert_not_called()
+        disable.assert_not_called()
+        self.assertEqual(manager.lifecycle_state, HotspotLifecycleState.STOPPED)
+        self.assertFalse(manager.is_running)
+        self.assertFalse(manager.legacy_mode)
+
+
 class DriverMacPolicyTests(unittest.TestCase):
     """模拟注册表与驱动边界；测试不读写真实 NetworkAddress，不重启真实网卡。"""
 
     def setUp(self):
+        self.recovery_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.recovery_dir.cleanup)
+        self.recovery_path = os.path.join(self.recovery_dir.name, "records.json")
+        recovery_path_patcher = patch.object(hotspot, "_recovery_records_path", return_value=self.recovery_path)
+        recovery_path_patcher.start()
+        self.addCleanup(recovery_path_patcher.stop)
         self.subkey = "0015"
         self.backup = hotspot._AdapterMacBackup(USB_ID, self.subkey, False)
         self.find = patch.object(hotspot, "_find_adapter_driver_subkey", return_value=self.subkey).start()
@@ -2272,6 +2968,7 @@ class DriverMacPolicyTests(unittest.TestCase):
 
     def test_restore_writes_original_value_and_type_exactly(self):
         backup = hotspot._AdapterMacBackup(USB_ID, self.subkey, True, "AABBCCDDEEFF", 1)
+        self.read.return_value = backup
         hotspot._restore_driver_mac(backup)
         self.write.assert_called_once_with(self.subkey, 1, "AABBCCDDEEFF")
         self.delete.assert_not_called()
@@ -2282,6 +2979,55 @@ class DriverMacPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(HotspotError, "还原所选热点网卡原来的 MAC 驱动参数失败"):
             hotspot._restore_driver_mac(self.backup)
         self.restart.assert_not_called()
+
+    def test_l13_m3_mac_change_refuses_to_write_when_recovery_record_cannot_be_saved(self):
+        with open(os.path.join(self.recovery_dir.name, "records.json"), "w", encoding="utf-8") as stream:
+            stream.write("{broken")
+        with self.assertRaisesRegex(HotspotError, "无法在修改网卡驱动参数前安全保存恢复记录"):
+            hotspot._prepare_driver_mac(USB_ID, "02:1A:2B:3C:4D:5E")
+        self.write.assert_not_called()
+        self.delete.assert_not_called()
+        self.restart.assert_not_called()
+
+    def test_l13_m3_mac_record_is_on_disk_before_restart_and_removed_only_after_restore(self):
+        observed = {}
+        def restart_hook(guid):
+            observed["records"] = recovery.RecoveryRecordStore(self.recovery_path).load()
+        self.restart.side_effect = restart_hook
+        backup = hotspot._prepare_driver_mac(USB_ID, "02:1A:2B:3C:4D:5E")
+        records = observed["records"]
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record.kind, recovery.KIND_NETWORK_ADDRESS)
+        self.assertFalse(record.original_exists)
+        self.assertEqual(record.intended_value, "021A2B3C4D5E")
+        self.assertEqual(record.intended_value_type, 1)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), (record,))
+
+        self.restart.side_effect = None
+        self.read.return_value = backup
+        hotspot._restore_driver_mac(backup)
+        self.delete.assert_called_once_with(self.subkey)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), ())
+
+    def test_l13_m3_mac_restore_readback_mismatch_keeps_record(self):
+        backup = hotspot._prepare_driver_mac(USB_ID, "02:1A:2B:3C:4D:5E")
+        record = recovery.RecoveryRecordStore(self.recovery_path).load()[0]
+        self.restart.reset_mock()
+        self.read.return_value = hotspot._AdapterMacBackup(USB_ID, self.subkey, True, "DEADBEEFCAFE", 1)
+        with self.assertRaisesRegex(HotspotError, "回读校验未通过[\\s\\S]*恢复记录已保留"):
+            hotspot._restore_driver_mac(backup)
+        self.restart.assert_not_called()
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), (record,))
+
+    def test_l13_m3_mac_restore_reload_failure_keeps_record(self):
+        backup = hotspot._prepare_driver_mac(USB_ID, "02:1A:2B:3C:4D:5E")
+        record = recovery.RecoveryRecordStore(self.recovery_path).load()[0]
+        self.read.return_value = backup
+        self.restart.side_effect = HotspotError("重启失败")
+        with self.assertRaisesRegex(HotspotError, "恢复记录已保留"):
+            hotspot._restore_driver_mac(backup)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), (record,))
 
     def test_physical_mac_must_match_after_reload(self):
         friendly = {USB_ID: {"mac_address": "02-1A-2B-3C-4D-5E"}}
@@ -2299,6 +3045,12 @@ class DriverBandPolicyTests(unittest.TestCase):
     """不读写真实注册表：验证 ChannelMode 策略、失败恢复和权限错误。"""
 
     def setUp(self):
+        self.recovery_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.recovery_dir.cleanup)
+        self.recovery_path = os.path.join(self.recovery_dir.name, "records.json")
+        recovery_path_patcher = patch.object(hotspot, "_recovery_records_path", return_value=self.recovery_path)
+        recovery_path_patcher.start()
+        self.addCleanup(recovery_path_patcher.stop)
         self.entry = hotspot._ChannelModeEntry("0015", 1, 1)
         patchers = [
             patch.object(hotspot, "_find_channel_mode_entry", return_value=self.entry),
@@ -2397,6 +3149,50 @@ class DriverBandPolicyTests(unittest.TestCase):
             hotspot._prepare_driver_band(USB_ID, "5")
         self.assertEqual(self.write.call_args_list, [((self.entry, 2),), ((self.entry, 1),)])
         self.assertEqual(self.restart.call_count, 2)
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), ())
+
+    def test_l13_m3_band_change_refuses_to_write_when_recovery_record_cannot_be_saved(self):
+        path = os.path.join(self.recovery_dir.name, "records.json")
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write("{broken")
+        with self.assertRaisesRegex(HotspotError, "无法在修改网卡驱动参数前安全保存恢复记录"):
+            hotspot._prepare_driver_band(USB_ID, "5")
+        self.write.assert_not_called()
+        self.restart.assert_not_called()
+        with open(path, encoding="utf-8") as stream:
+            self.assertEqual(stream.read(), "{broken")
+
+    def test_l13_m3_band_record_is_on_disk_before_restart_and_retained_for_caller_to_resolve(self):
+        observed = {}
+        def restart_hook(guid):
+            observed["records"] = recovery.RecoveryRecordStore(self.recovery_path).load()
+        self.restart.side_effect = restart_hook
+        policy = hotspot._prepare_driver_band(USB_ID, "5")
+        records = observed["records"]
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record.kind, recovery.KIND_CHANNEL_MODE)
+        self.assertTrue(record.original_exists)
+        self.assertEqual((record.original_value, record.original_value_type), (1, 1))
+        self.assertEqual((record.intended_value, record.intended_value_type), (2, 1))
+        self.assertEqual(record.registry_subkey, "0015")
+        self.assertEqual(policy.recovery_id, record.id)
+        self.assertTrue(policy.changed)
+        self.write.assert_called_once_with(self.entry, 2)
+        self.restart.assert_called_once_with(USB_ID)
+        # 记录由启动成功后的协调路径解决；单次修复函数不得提前删除恢复凭据。
+        self.assertEqual(recovery.RecoveryRecordStore(self.recovery_path).load(), (record,))
+
+    def test_l13_m3_band_write_failure_keeps_record_and_does_not_restart(self):
+        self.write.side_effect = PermissionError("access denied")
+        with self.assertRaisesRegex(HotspotError, "恢复记录已保留"):
+            hotspot._prepare_driver_band(USB_ID, "5")
+        self.restart.assert_not_called()
+        records = recovery.RecoveryRecordStore(self.recovery_path).load()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].kind, recovery.KIND_CHANNEL_MODE)
+        self.assertEqual(records[0].intended_value, 2)
+
 
 class WifiBandTests(unittest.TestCase):
     class Clock:
@@ -2686,6 +3482,111 @@ class IcsServiceStateTests(unittest.TestCase):
                 result, _run = self._query(stdout)
                 self.assertFalse(result)
 
+class VerificationContractTests(unittest.TestCase):
+    """M2：频段与共享观测三态，只用可控时间与只读替身验证。"""
+
+    def test_observed_band_truth_table_keeps_preferences_and_hard_constraints_apart(self):
+        for requested, observed, allowed, expected in (
+            ("5", "5", False, VerificationState.CONFIRMED),
+            ("2.4", "2.4", False, VerificationState.CONFIRMED),
+            ("auto", "5", False, VerificationState.CONFIRMED),
+            ("auto", "2.4", False, VerificationState.CONFIRMED),
+            ("auto", None, False, VerificationState.UNCONFIRMED),
+            ("auto", "6", False, VerificationState.UNCONFIRMED),
+            (None, "5", False, VerificationState.CONFIRMED),
+            ("5", None, True, VerificationState.UNCONFIRMED),
+            ("2.4", None, True, VerificationState.UNCONFIRMED),
+        ):
+            with self.subTest(requested=requested, observed=observed, allowed=allowed):
+                self.assertIs(
+                    hotspot._check_observed_band(requested, observed, allow_unmeasured=allowed),
+                    expected,
+                )
+        for requested, observed, allowed in (
+            ("5", None, False), ("2.4", None, False),
+        ):
+            with self.subTest(fixed_without_measurement=requested, allowed=allowed):
+                with self.assertRaisesRegex(HotspotError, "无法确认热点实际频段"):
+                    hotspot._check_observed_band(requested, observed, allow_unmeasured=allowed)
+        for requested, observed in (("5", "2.4"), ("2.4", "5"), ("5", "6")):
+            with self.subTest(mismatch=(requested, observed)):
+                with self.assertRaises(ObservedBandMismatch):
+                    hotspot._check_observed_band(requested, observed, allow_unmeasured=True)
+
+    def test_sharing_observer_requires_enabled_public_uplink_and_private_hotspot_pair(self):
+        public = {"enabled": True, "type": 0}
+        private = {"enabled": True, "type": 1}
+        cases = [
+            ("confirmed", {INTEL_ID: public, USB_ID: private}, VerificationState.CONFIRMED),
+            ("swapped_types", {INTEL_ID: private, USB_ID: public}, VerificationState.UNCONFIRMED),
+            ("public_disabled", {INTEL_ID: {"enabled": False, "type": 0}, USB_ID: private}, VerificationState.UNCONFIRMED),
+            ("private_disabled", {INTEL_ID: public, USB_ID: {"enabled": False, "type": 1}}, VerificationState.UNCONFIRMED),
+            ("private_wrong_type", {INTEL_ID: public, USB_ID: {"enabled": True, "type": 0}}, VerificationState.UNCONFIRMED),
+            ("missing_private", {INTEL_ID: public}, VerificationState.UNCONFIRMED),
+            ("empty", {}, VerificationState.UNCONFIRMED),
+        ]
+        for label, rows, expected in cases:
+            with self.subTest(case=label):
+                with patch.object(hosted_network, "read_ics_sharing", return_value=rows) as read:
+                    state = hotspot._observe_hotspot_sharing(INTEL_ID.upper(), "{" + USB_ID + "}")
+                self.assertIs(state, expected)
+                read.assert_called_once_with((INTEL_ID.upper(), "{" + USB_ID + "}"))
+        with patch.object(hosted_network, "read_ics_sharing", side_effect=hosted_network.HostedNetworkError("读取失败")):
+            self.assertIs(hotspot._observe_hotspot_sharing(INTEL_ID, USB_ID), VerificationState.UNCONFIRMED)
+        with patch.object(hosted_network, "read_ics_sharing", return_value=["not", "a", "mapping"]):
+            self.assertIs(hotspot._observe_hotspot_sharing(INTEL_ID, USB_ID), VerificationState.UNCONFIRMED)
+
+    def test_sharing_confirmation_polls_with_bounded_fake_clock_until_confirmed(self):
+        class FakeClock:
+            def __init__(self):
+                self.now = 100.0
+                self.sleeps = []
+            def monotonic(self):
+                return self.now
+            def sleep(self, seconds):
+                self.sleeps.append(seconds)
+                self.now += seconds
+        clock = FakeClock()
+        observations = [VerificationState.UNCONFIRMED, VerificationState.CONFIRMED]
+        with (
+            patch.object(hotspot.time, "monotonic", side_effect=clock.monotonic),
+            patch.object(hotspot.time, "sleep", side_effect=clock.sleep),
+            patch.object(hotspot, "_SHARE_CONFIRM_TIMEOUT", 1.0),
+            patch.object(hotspot, "_SHARE_CONFIRM_POLL_INTERVAL", 0.25),
+            patch.object(hotspot, "_observe_hotspot_sharing", side_effect=observations) as observe,
+        ):
+            state = HotspotManager()._confirm_hotspot_sharing(INTEL_ID, USB_ID)
+        self.assertIs(state, VerificationState.CONFIRMED)
+        self.assertEqual(observe.call_count, 2)
+        self.assertEqual(clock.sleeps, [0.25])
+        self.assertAlmostEqual(clock.now, 100.25)
+
+    def test_sharing_confirmation_fails_when_window_expires_without_confirmation(self):
+        class FakeClock:
+            def __init__(self):
+                self.now = 100.0
+                self.sleeps = []
+            def monotonic(self):
+                return self.now
+            def sleep(self, seconds):
+                self.sleeps.append(seconds)
+                self.now += seconds
+        clock = FakeClock()
+        with (
+            patch.object(hotspot.time, "monotonic", side_effect=clock.monotonic),
+            patch.object(hotspot.time, "sleep", side_effect=clock.sleep),
+            patch.object(hotspot, "_SHARE_CONFIRM_TIMEOUT", 0.3),
+            patch.object(hotspot, "_SHARE_CONFIRM_POLL_INTERVAL", 0.2),
+            patch.object(hotspot, "_observe_hotspot_sharing", return_value=VerificationState.UNCONFIRMED) as observe,
+        ):
+            with self.assertRaisesRegex(HotspotError, "未能确认互联网共享已生效"):
+                HotspotManager()._confirm_hotspot_sharing(INTEL_ID, USB_ID)
+        self.assertEqual(observe.call_count, 3)
+        self.assertEqual(len(clock.sleeps), 2)
+        self.assertAlmostEqual(clock.sleeps[0], 0.2)
+        self.assertAlmostEqual(clock.sleeps[1], 0.1)
+        self.assertAlmostEqual(clock.now, 100.3)
+
 
 class HotspotBindingTests(unittest.TestCase):
     """按系统报告的 Wi-Fi Direct 父设备识别 WinRT 返回成功但绑到另一张网卡的情况。"""
@@ -2733,22 +3634,28 @@ class HotspotBindingTests(unittest.TestCase):
         adapters[INTEL_WFD_ID]["status"] = "Up"
         hotspot._check_active_hotspot_binding(USB_ID, adapters)
 
-    def test_unknown_or_missing_parent_relationships_are_not_false_positives(self):
+    def test_unknown_or_missing_parent_relationships_cannot_confirm_binding(self):
         adapters = self._adapters()
         adapters[INTEL_WFD_ID]["parent_device_id"] = ""
-        hotspot._check_active_hotspot_binding(USB_ID, adapters)
-        adapters[INTEL_WFD_ID]["parent_device_id"] = INTEL_PNP_ID
-        hotspot._check_active_hotspot_binding(USB_ID, {USB_ID: adapters[USB_ID]})
+        with self.assertRaisesRegex(HotspotError, "无法确认"):
+            hotspot._check_active_hotspot_binding(USB_ID, adapters)
+        adapters = self._adapters()
+        with self.assertRaisesRegex(HotspotError, "无法确认"):
+            hotspot._check_active_hotspot_binding(USB_ID, {INTEL_ID: adapters[INTEL_ID], INTEL_WFD_ID: adapters[INTEL_WFD_ID]})
         adapters[INTEL_ID]["pnp_device_id"] = ""
-        hotspot._check_active_hotspot_binding(INTEL_ID, adapters)
-        hotspot._check_active_hotspot_binding(USB_ID, {})
+        with self.assertRaisesRegex(HotspotError, "无法确认"):
+            hotspot._check_active_hotspot_binding(INTEL_ID, adapters)
+        with self.assertRaisesRegex(HotspotError, "无法确认"):
+            hotspot._check_active_hotspot_binding(USB_ID, {})
         with patch.object(hotspot, "_query_net_adapters", return_value={}):
-            hotspot._check_active_hotspot_binding(USB_ID)
+            with self.assertRaisesRegex(HotspotError, "无法确认"):
+                hotspot._check_active_hotspot_binding(USB_ID)
 
-    def test_no_active_wfd_is_not_an_error(self):
+    def test_no_active_wfd_cannot_confirm_binding(self):
         adapters = self._adapters()
         adapters[INTEL_WFD_ID]["status"] = "Disconnected"
-        hotspot._check_active_hotspot_binding(USB_ID, adapters)
+        with self.assertRaisesRegex(HotspotError, "无法确认"):
+            hotspot._check_active_hotspot_binding(USB_ID, adapters)
 
     def test_multiple_foreign_wfds_are_all_identified_in_error(self):
         adapters = self._adapters()
@@ -2806,7 +3713,7 @@ class HotspotBindingTests(unittest.TestCase):
         self.assertGreaterEqual(query.call_count, 2)
         self.assertAlmostEqual(clock.now, hotspot._HOTSPOT_BINDING_WAIT_TIMEOUT, places=3)
 
-    def test_wait_returns_conservatively_when_no_wfd_is_active_by_deadline(self):
+    def test_wait_cannot_confirm_when_no_wfd_is_active_by_deadline(self):
         adapters = self._adapters()
         adapters[WFD4_ID]["status"] = "Disconnected"
         adapters[INTEL_WFD_ID]["status"] = "Disconnected"
@@ -2816,7 +3723,8 @@ class HotspotBindingTests(unittest.TestCase):
             patch.object(hotspot.time, "monotonic", side_effect=clock.monotonic),
             patch.object(hotspot.time, "sleep", side_effect=clock.sleep),
         ):
-            hotspot._wait_for_active_hotspot_binding(USB_ID)
+            with self.assertRaisesRegex(HotspotError, "无法确认"):
+                hotspot._wait_for_active_hotspot_binding(USB_ID)
         self.assertGreaterEqual(query.call_count, 2)
         self.assertAlmostEqual(clock.now, hotspot._HOTSPOT_BINDING_WAIT_TIMEOUT, places=3)
 

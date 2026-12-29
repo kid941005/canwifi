@@ -8,6 +8,7 @@ import itertools
 import sys
 import unittest
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -17,6 +18,8 @@ try:
 finally:
     # main.py installs a global excepthook at import time; keep the test process clean.
     sys.excepthook = _previous_excepthook
+
+from core.protected_paths import ProtectedPathError
 
 
 class FakeClock:
@@ -95,6 +98,7 @@ def startup_env(
             send_activation=send_activation,
             hotspot_state=hotspot_state_mock,
             warning=warning,
+            critical=message_box.critical,
             main_window_cls=main_window_cls,
             window=main_window_cls.return_value,
             monitor_cls=monitor_cls,
@@ -278,6 +282,42 @@ class MainStartupTests(unittest.TestCase):
         env.window.show.assert_called_once_with()
         env.monitor.stop.assert_called_once_with()
         env.monitor.wait.assert_called_once_with()
+
+    def test_frozen_build_in_unprotected_directory_is_blocked_before_mutex_or_window(self):
+        with startup_env(last_errors=[0]) as env, \
+             patch.object(main_module.sys, "frozen", True, create=True), \
+             patch.object(main_module.sys, "executable", r"C:\Users\Public\canwifi.exe"), \
+             patch.object(main_module, "ensure_protected_install_directory", side_effect=ProtectedPathError("受保护目录校验失败")) as gate:
+            result = main_module.main()
+        self.assertEqual(result, 6)
+        gate.assert_called_once()
+        env.critical.assert_called_once()
+        self.assertIn("安装位置不安全", env.critical.call_args.args[1])
+        env.create_mutex.assert_not_called()
+        env.main_window_cls.assert_not_called()
+        env.app.exec.assert_not_called()
+
+    def test_frozen_build_from_protected_install_directory_continues_to_window(self):
+        install_dir = r"C:\Program Files\canwifi"
+        with startup_env(last_errors=[0], exec_result=0) as env, \
+             patch.object(main_module.sys, "frozen", True, create=True), \
+             patch.object(main_module.sys, "executable", install_dir + r"\canwifi.exe"), \
+             patch.object(main_module, "ensure_protected_install_directory", return_value=Path(install_dir)) as gate:
+            with self.assertRaises(SystemExit) as raised:
+                main_module.main()
+        self.assertEqual(raised.exception.code, 0)
+        gate.assert_called_once_with(Path(install_dir))
+        env.create_mutex.assert_called_once()
+        env.main_window_cls.assert_called_once()
+        env.critical.assert_not_called()
+
+    def test_source_checkout_startup_is_not_blocked_by_frozen_install_gate(self):
+        with startup_env(last_errors=[0], exec_result=0) as env, \
+             patch.object(main_module, "ensure_protected_install_directory") as gate:
+            with self.assertRaises(SystemExit):
+                main_module.main()
+        gate.assert_not_called()
+        env.main_window_cls.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from core.protected_paths import ProtectedPathError, ensure_protected_install_directory
+
 
 SCHEMA_VERSION = 2
 LEGACY_SCHEMA_VERSIONS = (1,)
@@ -33,9 +35,10 @@ class AdapterInventory(dict):
 
 
 def _probe_path() -> Path:
-    """Resolve only the probe bundled with the source tree or frozen executable."""
+    """解析随源码树或打包安装树分发的原生助手；打包版绝不使用临时解包目录。"""
     if getattr(sys, "frozen", False):
-        return Path(sys._MEIPASS) / "native" / "canwifi-netprobe.exe"
+        install_root = Path(sys.executable).resolve().parent
+        return install_root / "_internal" / "native" / "canwifi-netprobe.exe"
     return Path(__file__).resolve().parent.parent / "native" / "bin" / "canwifi-netprobe.exe"
 
 
@@ -96,6 +99,13 @@ def query_net_adapters() -> Optional[dict]:
     shell. A partial or malformed response is never returned as an inventory.
     """
     executable = _probe_path()
+    if getattr(sys, "frozen", False):
+        # 打包版只从受保护安装目录执行固定助手；目录不可信时宁可没有健康元数据，
+        # 也不运行可能被普通用户替换的高权限原生程序（调用方据此拒绝自动修复）。
+        try:
+            ensure_protected_install_directory(Path(sys.executable).resolve().parent)
+        except ProtectedPathError:
+            return None
     try:
         completed = subprocess.run(
             [str(executable)],

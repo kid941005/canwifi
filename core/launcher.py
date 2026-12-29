@@ -44,6 +44,8 @@ LEGACY_EXE_NAMES = frozenset(name.casefold() for name in (
 "canwifi-1.7.12.exe",
     "canwifi-1.7.13.exe",
     "canwifi-1.7.14.exe",
+    "canwifi-1.8.0.exe",
+    "canwifi-1.8.1.exe",
 ))
 
 _QUERY_ACCESS = win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ
