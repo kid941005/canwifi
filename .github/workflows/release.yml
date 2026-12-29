@@ -46,12 +46,14 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ steps.meta.outputs.version }}"
-          $built = "dist\canwifi.exe"
-          $exe = "dist\canwifi-$version.exe"
+          $built = "dist\canwifi"
+          $exe = Join-Path $built "canwifi.exe"
           $zip = "dist\canwifi-$version-win64.zip"
-          if (-not (Test-Path -LiteralPath $built)) { throw "Missing built executable: $built" }
-          Copy-Item -LiteralPath $built -Destination $exe -Force
-          Compress-Archive -LiteralPath $exe -DestinationPath $zip -CompressionLevel Optimal -Force
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing built executable: $exe" }
+          if (-not (Test-Path -LiteralPath (Join-Path $built "_internal\native\canwifi-netprobe.exe") -PathType Leaf)) { throw "Missing bundled native helper" }
+          if (-not (Test-Path -LiteralPath (Join-Path $built "_internal\win32\win32security.pyd") -PathType Leaf)) { throw "Missing win32security runtime" }
+          if (-not (Get-ChildItem -LiteralPath (Join-Path $built "_internal\pywin32_system32") -Filter "pywintypes*.dll" -File | Select-Object -First 1)) { throw "Missing pywintypes runtime" }
+          Compress-Archive -LiteralPath $built -DestinationPath $zip -CompressionLevel Optimal -Force
           Get-FileHash -Algorithm SHA256 -LiteralPath $exe, $zip | Format-List | Out-String | Write-Host
 
       - name: Publish GitHub Release
@@ -74,5 +76,4 @@ jobs:
           name: canwifi-${{ steps.meta.outputs.version }}-win64
           path: |
             dist/canwifi-${{ steps.meta.outputs.version }}-win64.zip
-            dist/canwifi-${{ steps.meta.outputs.version }}.exe
           if-no-files-found: error
