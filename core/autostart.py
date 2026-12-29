@@ -133,8 +133,8 @@ def _validate_autostart_target(target: AutostartTarget) -> None:
     assessment = assess_directory_protection(command.parent)
     if not assessment.protected:
         raise AutostartError(
-            "不能为未受保护的位置注册管理员登录自启：程序必须安装在受保护的管理员目录（默认 C:\\Program Files\\canwifi），"
-            "且只能启动安装目录中的 canwifi.exe。请使用安装包安装后再开启自启。"
+            "不能为未受保护的位置注册管理员登录自启：程序必须位于受保护的管理员目录（默认 C:\\Program Files\\canwifi），"
+            "且只能启动该目录中的 canwifi.exe。便携目录可直接运行；若要启用登录自启，请把整个程序目录移到受保护目录后再重新勾选。"
         )
 
 

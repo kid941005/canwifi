@@ -1,9 +1,9 @@
-"""受保护的安装目录、状态目录与 ACL 判定（仅 Windows）。
+"""目录保护评估与受保护状态目录（仅 Windows）。
 
-安装目录必须位于管理员保护路径：目录本身及所有可写 ACE 的受托者只能是
-SYSTEM / Administrators / TrustedInstaller 等受信任主体；普通用户、
-Authenticated Users、Everyone、Users 等不得拥有写入、改 ACL 或删除权限。
-未知或不完整的安全描述符按“不受保护”处理（fail closed）。
+目录保护评估用于登录自启等需要管理员保护路径的场景：目录本身及所有可写
+ACE 的受托者只能是 SYSTEM / Administrators / TrustedInstaller 等受信任
+主体；未知或不完整的安全描述符按“不受保护”处理（fail closed）。
+canwifi 的状态目录始终按此规则创建和校验。
 """
 
 from __future__ import annotations
@@ -13,12 +13,6 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-
-PROTECTED_INSTALL_MESSAGE = (
-    "canwifi 必须从受保护的管理员安装目录运行（默认 C:\\Program Files\\canwifi）。"
-    "当前程序所在目录允许普通用户或其他不受信任的主体写入，继续运行可能让高权限进程加载被替换的程序或原生助手。"
-    "请使用安装包重新安装到受保护目录，不要从下载目录或桌面直接运行。"
-)
 
 _TRUSTED_WRITERS = frozenset({
     "S-1-5-18",  # SYSTEM
@@ -151,15 +145,6 @@ def assess_directory_protection(path: os.PathLike | str) -> ProtectionAssessment
     except Exception:
         return ProtectionAssessment(False, ("security_unavailable",))
     return assess_directory_security(security)
-
-
-def ensure_protected_install_directory(path: os.PathLike | str) -> Path:
-    """打包版启动与原生助手执行前的强制门禁；不满足即抛出。"""
-    resolved = Path(path)
-    assessment = assess_directory_protection(resolved)
-    if not assessment.protected:
-        raise ProtectedPathError(PROTECTED_INSTALL_MESSAGE)
-    return resolved
 
 
 def _apply_private_security(path: str) -> None:

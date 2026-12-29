@@ -1,13 +1,11 @@
 import sys
 import os
-from pathlib import Path
 from PyQt6.QtWidgets import QApplication, QMessageBox
 from PyQt6.QtGui import QIcon
 from gui.main_window import MainWindow
 from core.hotspot import hotspot_is_active
 from core.launcher import MUTEX_NAME, find_legacy_instances, terminate_legacy_instances
 from core.version import APP_TITLE
-from core.protected_paths import ProtectedPathError, ensure_protected_install_directory
 import win32event
 import win32api
 import winerror
@@ -71,14 +69,6 @@ sys.excepthook = exception_hook
 
 def main():
     app = QApplication(sys.argv)
-    # 打包版携带管理员清单，只能从管理员受保护目录运行：防止普通用户替换
-    # 主程序、_internal 或原生助手后借高权限启动执行任意代码。
-    if getattr(sys, "frozen", False):
-        try:
-            ensure_protected_install_directory(Path(sys.executable).resolve().parent)
-        except ProtectedPathError as exc:
-            QMessageBox.critical(None, f'{APP_TITLE} · 安装位置不安全', str(exc))
-            return 6
     icon_path = get_asset_path(os.path.join('assets', 'icon.ico'))
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))

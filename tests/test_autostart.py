@@ -458,6 +458,8 @@ class AutostartTargetSecurityTests(unittest.TestCase):
             with self.assertRaises(AutostartError) as caught:
                 autostart.set_autostart(True, target)
         self.assertIn("未受保护", str(caught.exception))
+        self.assertIn("便携目录可直接运行", str(caught.exception))
+        self.assertIn("受保护目录", str(caught.exception))
         run.assert_not_called()
 
     def test_arguments_are_rejected_so_no_writable_script_can_be_scheduled(self):

@@ -25,7 +25,7 @@ a = Analysis(
         'PyQt6.QtMultimedia', 'PyQt6.QtDBus', 'PyQt6.QtWebEngine',
         'PyQt6.QtWebEngineCore', 'PyQt6.QtWebEngineWidgets',
         'PyQt6.QtPositioning', 'cryptography', 'lib2to3',
-        # win32security（受保护安装目录/状态目录 ACL 校验）依赖 pywintypes，不能排除。
+        # win32security（受保护状态目录 ACL 校验）依赖 pywintypes，不能排除。
         '_decimal', 'win32com', 'pythoncom',
         'pkg_resources', 'IPython', 'jedi', 'colorama',
         # WinRT 的异步投影依赖 asyncio，而 asyncio 又依赖 concurrent 和 logging。
@@ -85,8 +85,8 @@ exe = EXE(
     uac_admin=True,
 )
 
-# onedir：安装目录包含 canwifi.exe 与 _internal\\ 资源，程序与只读原生助手
-# 始终从同一受保护安装树运行，不再每次启动解包到用户可写临时目录。
+# onedir：解压目录包含 canwifi.exe 与 _internal\\ 资源，可从任意目录直接运行。
+# 原生只读助手始终使用同目录的固定路径，不再每次启动解包到临时目录。
 coll = COLLECT(
     exe,
     a.binaries,

@@ -1,4 +1,4 @@
-"""受保护安装目录与管理员状态目录的判定和强制门禁测试（不改系统 ACL）。"""
+"""目录保护评估与管理员状态目录的判定测试（不改系统 ACL）。"""
 
 import os
 import tempfile
@@ -13,7 +13,6 @@ from core.protected_paths import (
     ProtectedPathError,
     assess_directory_protection,
     assess_directory_security,
-    ensure_protected_install_directory,
     ensure_state_subdirectory,
 )
 
@@ -72,24 +71,13 @@ class ProtectionDecisionTests(unittest.TestCase):
             self.assertEqual(assess_directory_protection(file_path).reasons, ("not_directory",))
 
 
-class ProtectedInstallGateTests(unittest.TestCase):
+class ProgramFilesLayoutTests(unittest.TestCase):
     def test_real_program_files_is_protected_and_default_install_is_under_it(self):
         program_files = protected_paths.program_files_dir()
         self.assertTrue(program_files.is_absolute())
         self.assertEqual(protected_paths.default_install_dir().parent, program_files)
         assessment = assess_directory_protection(program_files)
         self.assertTrue(assessment.protected, assessment.reasons)
-
-    def test_temporary_user_writable_directory_is_rejected_by_gate(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaises(ProtectedPathError) as caught:
-                ensure_protected_install_directory(directory)
-            self.assertIn("受保护", str(caught.exception))
-
-    def test_gate_returns_path_only_after_protection_check_passes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with patch.object(protected_paths, "assess_directory_protection", return_value=SimpleNamespace(protected=True)):
-                self.assertEqual(ensure_protected_install_directory(directory), Path(directory))
 
     def test_known_folder_failure_is_reported_not_defaulted(self):
         with patch.object(protected_paths.ctypes.windll.shell32, "SHGetFolderPathW", return_value=5):
