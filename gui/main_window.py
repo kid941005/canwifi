@@ -13,6 +13,9 @@ from core.hotspot import (
     HotspotError, HotspotManager, normalize_mac_address,
 )
 from core import autostart
+from core.preflight import (
+    CheckState, PreflightCheck, PreflightReport, PreflightNotReady, run_preflight_self_check,
+)
 from core.secure_store import SecretStoreError, is_protected_secret, protect_secret, unprotect_secret
 from core.version import APP_TITLE, APP_VERSION
 from gui.styles import MAIN_STYLE
@@ -43,6 +46,13 @@ class HotspotWorker(QThread):
     def run(self):
         try:
             if self.action == "start":
+                try:
+                    report = run_preflight_self_check(self.adapter_id)
+                except Exception as exc:
+                    self.failed.emit(f"启动前自测过程出错（{type(exc).__name__}），热点未启动。请重新打开 canwifi 后再试。")
+                    return
+                if not report.ready:
+                    raise PreflightNotReady(report)
                 if self.recovery_authorization is None:
                     self.manager.create_hotspot(self.ssid, self.passphrase, self.adapter_id, self.band, self.ssid_24, self.custom_mac)
                 else:
@@ -62,6 +72,26 @@ class HotspotWorker(QThread):
             self.failed.emit(str(exc) or exc.__class__.__name__)
         else:
             self.succeeded.emit()
+
+class PreflightWorker(QThread):
+    """在后台执行只读自测；按钮主动触发的报告仅供查看，不改变热点状态。"""
+
+    checked = pyqtSignal(object)
+
+    def __init__(self, adapter_id=None):
+        super().__init__()
+        self.adapter_id = adapter_id
+
+    def run(self):
+        try:
+            report = run_preflight_self_check(self.adapter_id)
+        except Exception as exc:
+            report = PreflightReport((PreflightCheck(
+                "运行前置自测", CheckState.FAIL,
+                f"自测过程出错（{type(exc).__name__}），无法确认当前状态。",
+                "重新打开 canwifi 后再试；若反复出现，请重新解压完整发行包并确认以管理员身份运行。",
+            ),))
+        self.checked.emit(report)
 
 class DnsProbeWorker(QThread):
     """启动成功后只读检查热点网关的 DNS 代理，不参与启动或自动修复。"""
@@ -179,6 +209,9 @@ class MainWindow(QMainWindow):
         self._task_succeeded = False
         self._last_start_request = None
         self._recovery_prompt_message = None
+        self._preflight_worker = None
+        self._preflight_busy = False
+        self.last_preflight_report = None
         self._dns_probe_workers = set()
         self._dns_probe_generation = 0
         self._dns_check_state = "idle"
@@ -338,6 +371,9 @@ class MainWindow(QMainWindow):
             return
         if self.is_processing:
             QMessageBox.information(self, "请稍候", "热点操作正在进行中，请等待完成后再退出。")
+            return
+        if self._preflight_busy:
+            QMessageBox.information(self, "请稍候", "启动前自测正在进行中，请等待结果后再退出。")
             return
         if self._autostart_busy:
             QMessageBox.information(self, "请稍候", "开机自启设置正在进行中，请等待完成后再退出。")
@@ -626,7 +662,8 @@ class MainWindow(QMainWindow):
         # 继续提供“重试关闭热点”；不能仅限主动停止的动作。
         self._close_retry_needed = bool(self.hotspot.is_running)
         self._sync_hotspot_ui(failed=not self.hotspot.is_running)
-        QMessageBox.warning(self, "热点操作失败", message or "未知错误")
+        title = "启动前自测未通过" if str(message or "").startswith("启动前自测未通过") else "热点操作失败"
+        QMessageBox.warning(self, title, message or "未知错误")
 
     def _on_recovery_required(self, action, message):
         """后台线程只上报需要授权的动作；对话框和重试只在主线程处理。"""
@@ -779,18 +816,52 @@ class MainWindow(QMainWindow):
         return True
 
     def on_refresh_clicked(self):
-        if self.is_processing or self.hotspot.is_running:
+        if self.is_processing or self._preflight_busy or self.hotspot.is_running:
             return
         self.refresh_adapters()
 
     def on_adapter_changed(self, _index):
-        if self.is_processing or self.hotspot.is_running:
+        if self.is_processing or self._preflight_busy or self.hotspot.is_running:
             return
         selected = self._selected_adapter()
         if selected is not None:
             self.settings.setValue("hotspot_adapter_id", selected.id)
         self._sync_legacy_options()
         self._apply_ssid_mode(self.separate_ssid_checkbox.isChecked())
+        self._update_controls()
+
+    def on_preflight_clicked(self):
+        """手动只读自测；不启动热点，不修改网卡、驱动或服务配置。"""
+        if self.is_processing or self._preflight_busy or self._quitting or self.hotspot.is_running:
+            return
+        adapter = self._selected_adapter()
+        if adapter is None:
+            QMessageBox.warning(self, "无法自测", "请先选择要检查的热点 Wi-Fi 网卡；若列表为空，请点击“刷新网卡”或插入 USB Wi-Fi 网卡。")
+            return
+        self._preflight_busy = True
+        self.preflight_button.setText("正在自测…")
+        worker = PreflightWorker(adapter.id)
+        worker.checked.connect(self._on_preflight_checked)
+        worker.finished.connect(self._on_preflight_finished)
+        self._preflight_worker = worker
+        self._update_controls()
+        worker.start()
+
+    def _on_preflight_checked(self, report):
+        self.last_preflight_report = report
+        if report.ready:
+            title = "启动前自测：有需注意事项" if report.warnings else "启动前自测通过"
+            QMessageBox.information(self, title, report.to_text())
+        else:
+            QMessageBox.warning(self, "启动前自测未通过", report.to_text())
+
+    def _on_preflight_finished(self):
+        worker = self._preflight_worker
+        self._preflight_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self._preflight_busy = False
+        self.preflight_button.setText("开始前自测")
         self._update_controls()
 
     def _sync_legacy_options(self):
@@ -998,13 +1069,14 @@ class MainWindow(QMainWindow):
         return next((item for item in self.adapters if item.id == current), None)
 
     def _update_controls(self):
-        busy = self.is_processing or self._quitting
+        busy = self.is_processing or self._quitting or self._preflight_busy
         running = self.hotspot.is_running
         editable = not busy and not running
         selected = self._selected_adapter()
         self.adapter_combo.setEnabled(editable and bool(self.adapters))
         self.band_combo.setEnabled(editable)
         self.refresh_button.setEnabled(editable)
+        self.preflight_button.setEnabled(editable and selected is not None)
         self.ssid_input.setEnabled(editable)
         self.separate_ssid_checkbox.setEnabled(editable)
         self.ssid_24_input.setEnabled(editable)
@@ -1029,6 +1101,9 @@ class MainWindow(QMainWindow):
         self._update_adapter_hint()
 
     def _update_adapter_hint(self):
+        if self._preflight_busy:
+            self._set_adapter_hint("正在检查管理员权限、Wi-Fi 网卡、驱动端点和互联网上行（只读，不会修改任何设置）…", "warning")
+            return
         if self._quitting:
             self._set_adapter_hint("正在停止热点并还原网卡设置，完成后会自动退出，请稍候…", "warning")
             return
@@ -1342,6 +1417,11 @@ class MainWindow(QMainWindow):
         # 热点网卡选择
         adapter_label = QLabel("热点网卡")
         adapter_label.setObjectName("fieldLabel")
+        self.preflight_button = QPushButton("开始前自测")
+        self.preflight_button.setObjectName("preflightLink")
+        self.preflight_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preflight_button.setToolTip("只读检查管理员权限、Wi-Fi 网卡、互联网上行、已有热点与驱动健康状态；不修改任何设置，不开启热点。")
+        self.preflight_button.clicked.connect(self.on_preflight_clicked)
         self.adapter_combo = QComboBox()
         self.adapter_combo.setObjectName("adapterCombo")
         self.adapter_combo.setAccessibleName("热点网卡")
@@ -1375,7 +1455,12 @@ class MainWindow(QMainWindow):
         adapter_section_layout = QVBoxLayout(adapter_section)
         adapter_section_layout.setContentsMargins(0, 0, 0, 0)
         adapter_section_layout.setSpacing(5)
-        adapter_section_layout.addWidget(adapter_label)
+        adapter_heading_row = QHBoxLayout()
+        adapter_heading_row.setContentsMargins(0, 0, 0, 0)
+        adapter_heading_row.addWidget(adapter_label)
+        adapter_heading_row.addStretch(1)
+        adapter_heading_row.addWidget(self.preflight_button)
+        adapter_section_layout.addLayout(adapter_heading_row)
         adapter_section_layout.addLayout(adapter_row)
         adapter_section_layout.addSpacing(1)
         adapter_section_layout.addWidget(self.adapter_hint_label)

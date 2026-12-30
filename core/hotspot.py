@@ -24,7 +24,7 @@ from enum import Enum
 from types import SimpleNamespace
 from typing import Optional
 
-from core import hosted_network, recovery
+from core import hosted_network, netprobe, recovery
 from core.netprobe import query_net_adapters as _query_native_net_adapters
 from core.protected_paths import ProtectedPathError, ensure_state_subdirectory
 from core.version import APP_VERSION
@@ -117,12 +117,14 @@ _BAND_SCAN_TIMEOUT = 8.0
 # 给一个短确认窗口，避免把尚未刷新的状态误报为错绑，同时远早于 8 秒信标扫描。
 _HOTSPOT_BINDING_WAIT_TIMEOUT = 2.0
 _HOTSPOT_BINDING_POLL_INTERVAL = 0.15
-# 共享关系只读确认：WinRT 报 ON 不代表 ICS 已将上行和热点端点配对。
-_SHARE_CONFIRM_TIMEOUT = 2.5
+# 共享网关只读确认：WinRT 报 ON 后，SharedAccess 还需要数秒才会把固定 ICS
+# 网关地址分配给热点虚拟网卡；2.5 秒在真机上会在网关就绪前误判失败。
+_SHARE_CONFIRM_TIMEOUT = 10.0
 _SHARE_CONFIRM_POLL_INTERVAL = 0.2
 
 # Windows 移动热点（ICS）的固定网关也是其内置 DNS 代理的地址。
 _ICS_GATEWAY = "192.168.137.1"
+_ICS_GATEWAY_PREFIX_LENGTH = 24
 _DNS_PROBE_NAME = "www.msftconnecttest.com"
 _DNS_PROBE_TIMEOUT = 0.65
 # 后台只读探测，不阻塞启动。共享服务重建 DNS 代理可能需要等第一次客户端关联，
@@ -372,6 +374,7 @@ class _ChannelModeEntry:
     subkey: str
     mode: int
     value_type: int
+    adapter_guid: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -760,20 +763,52 @@ def _find_channel_mode_entry(adapter_guid: str) -> Optional[_ChannelModeEntry]:
                         return None
                     if mode not in _CHANNEL_MODE_LABELS:
                         return None
-                    return _ChannelModeEntry(subkey, mode, value_type)
+                    return _ChannelModeEntry(subkey, mode, value_type, adapter_guid)
             except OSError:
                 continue
     return None
 
 
 def _write_channel_mode(entry: _ChannelModeEntry, mode: int) -> None:
-    if winreg is None:
-        raise OSError("winreg 不可用")
-    data = str(mode) if entry.value_type == winreg.REG_SZ else int(mode)
-    with winreg.OpenKey(
-        winreg.HKEY_LOCAL_MACHINE, _NET_CLASS_KEY + "\\" + entry.subkey, 0, winreg.KEY_SET_VALUE
-    ) as key:
-        winreg.SetValueEx(key, "ChannelMode", 0, entry.value_type, data)
+    """通过网卡高级属性写入 ChannelMode，让驱动收到配置变更（1.8.5 真机修复）。
+
+    直接改注册表虽然回读正确，老 MediaTek netr28ux 驱动却不会实际切换频段；
+    Set-NetAdapterAdvancedProperty 是 Windows 支持的属性写入路径。此函数只写值，
+    不重启网卡；调用方仍负责恢复记录、健康门禁、额度与重载。
+    """
+    try:
+        adapter_guid = str(uuid.UUID(str(entry.adapter_guid))).lower()
+    except (ValueError, AttributeError, TypeError):
+        raise OSError("缺少网卡标识，无法写入 ChannelMode 高级属性") from None
+    if mode not in _CHANNEL_MODE_LABELS:
+        raise OSError("不支持的 ChannelMode 目标值")
+    script = r'''
+$ErrorActionPreference = 'Stop'
+$wanted = '{%s}'
+try {
+    $adapter = Get-NetAdapter -IncludeHidden -ErrorAction Stop |
+        Where-Object { [string]$_.InterfaceGuid -eq $wanted } |
+        Select-Object -First 1
+} catch { exit 41 }
+if ($null -eq $adapter) { exit 41 }
+try {
+    Set-NetAdapterAdvancedProperty -Name $adapter.Name -RegistryKeyword 'ChannelMode' -RegistryValue %d -NoRestart -ErrorAction Stop
+} catch { exit 42 }
+exit 0
+''' % (adapter_guid, int(mode))
+    try:
+        completed = subprocess.run(
+            [
+                "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass", "-Command", script,
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError("写入网卡 ChannelMode 高级属性失败：系统调用未完成") from exc
+    if completed.returncode != 0:
+        raise OSError(f"写入网卡 ChannelMode 高级属性失败（错误码 {completed.returncode}）")
 
 
 def _format_mac_address(number: int) -> str:
@@ -1505,24 +1540,32 @@ def _check_observed_band(
 
 
 def _observe_hotspot_sharing(uplink_guid: str, private_guid: str) -> VerificationState:
-    """只读核对 ICS：上行必须是公用共享(type 0)，热点端点必须是专用共享(type 1)。"""
+    """只读核对 WinRT 热点的真实共享网关与可用上行地址。
+
+    现代移动热点由 WinRT 交给 SharedAccess 配置，实际生效时热点虚拟网卡会获得
+    固定 ICS 网关 192.168.137.1/24，但旧式 HNetCfg COM 仍报告共享未启用。
+    因此这里只认 IP Helper API 返回的地址事实，不把旧 COM 标志当作现代热点状态。
+    """
     try:
-        rows = hosted_network.read_ics_sharing((uplink_guid, private_guid))
+        public_key = str(uuid.UUID(str(uplink_guid))).lower()
+        private_key = str(uuid.UUID(str(private_guid))).lower()
+    except (ValueError, AttributeError, TypeError):
+        return VerificationState.UNCONFIRMED
+    try:
+        private_addresses = netprobe.read_ipv4_addresses(private_key)
+        uplink_addresses = netprobe.read_ipv4_addresses(public_key)
+        private_ok = any(
+            item.address == _ICS_GATEWAY and item.prefix_length == _ICS_GATEWAY_PREFIX_LENGTH
+            for item in private_addresses
+        )
+        uplink_ok = any(
+            item.address != "0.0.0.0" and not item.address.startswith("169.254.")
+            and 1 <= item.prefix_length <= 32
+            for item in uplink_addresses
+        )
     except Exception:
         return VerificationState.UNCONFIRMED
-    if not isinstance(rows, dict):
-        return VerificationState.UNCONFIRMED
-    public = rows.get(_canonical_guid(uplink_guid))
-    private = rows.get(_canonical_guid(private_guid))
-    public_ok = (
-        isinstance(public, dict) and public.get("enabled") is True
-        and type(public.get("type")) is int and public.get("type") == 0
-    )
-    private_ok = (
-        isinstance(private, dict) and private.get("enabled") is True
-        and type(private.get("type")) is int and private.get("type") == 1
-    )
-    return VerificationState.CONFIRMED if public_ok and private_ok else VerificationState.UNCONFIRMED
+    return VerificationState.CONFIRMED if private_ok and uplink_ok else VerificationState.UNCONFIRMED
 
 
 def _choose_band_scanner(available: dict, chosen_guid: str, uplink_guid: Optional[str]) -> Optional[str]:
@@ -1925,7 +1968,8 @@ class HotspotManager:
             now = time.monotonic()
             if now >= deadline:
                 raise HotspotError(
-                    "未能确认互联网共享已生效：Windows 尚未将上行网卡与热点虚拟网卡配对为公用/专用共享关系。"
+                    "未能确认互联网共享已生效：热点虚拟网卡尚未获得 Windows 的 ICS 网关地址（192.168.137.1/24），"
+                    "或上行网卡没有有效的 IPv4 地址。"
                     "热点不会标记为可用；请确认以管理员身份运行 canwifi、SharedAccess 服务正常后重试。"
                 )
             time.sleep(min(_SHARE_CONFIRM_POLL_INTERVAL, max(0.0, deadline - now)))

@@ -17,11 +17,14 @@ from core.hotspot import (
     WifiAdapterInfo,
 )
 from core.secure_store import SecretStoreError, is_protected_secret, protect_secret, unprotect_secret
+from core.preflight import CheckState, PreflightCheck, PreflightReport
 from core.version import APP_TITLE, APP_VERSION
 from gui.main_window import HotspotWorker, MainWindow
 from gui.speedtest_dialog import SpeedTestDialog
 from gui.styles import MAIN_STYLE, _asset_url
 
+
+READY_PREFLIGHT = PreflightReport((PreflightCheck("启动前自测", CheckState.PASS, "已就绪。"),))
 
 ADAPTERS = [
     WifiAdapterInfo("usb-test-guid", "WLAN 2", "MediaTek USB Wi-Fi", "Disconnected", False),
@@ -91,6 +94,24 @@ class DummyTaskWorker(QObject):
     def deleteLater(self):
         self.deleted = True
 
+
+class DummyPreflightWorker(QObject):
+    """手动发出只读自测结果的线程替身，不启动真实后台线程。"""
+
+    checked = pyqtSignal(object)
+    finished = pyqtSignal()
+
+    def __init__(self, adapter_id=None):
+        super().__init__()
+        self.adapter_id = adapter_id
+        self.started = False
+        self.deleted = False
+
+    def start(self):
+        self.started = True
+
+    def deleteLater(self):
+        self.deleted = True
 
 class DummyDnsWorker(QObject):
     """可手动发出 DNS 结果的线程替身；不启动真实后台线程。"""
@@ -936,6 +957,124 @@ class MainWindowUiTests(unittest.TestCase):
             worker.recovery_required.emit(HighImpactAction.RESTART_WLAN_SERVICE.value, "需要授权")
             self.assertEqual(w._recovery_prompt_message, "需要授权")
 
+    def test_manual_preflight_is_read_only_and_reports_warning_then_restores_controls(self):
+        w = self.window
+        report = PreflightReport((
+            PreflightCheck("管理员权限", CheckState.PASS, "当前进程已提升。"),
+            PreflightCheck("驱动状态", CheckState.WARNING, "当前没有 Wi-Fi Direct 虚拟端点。", "先拔插 USB 网卡。"),
+        ))
+        with patch("gui.main_window.PreflightWorker", DummyPreflightWorker), \
+             patch("gui.main_window.QMessageBox.information") as info, \
+             patch("gui.main_window.QMessageBox.warning") as warning:
+            w.on_preflight_clicked()
+            worker = w._preflight_worker
+            self.assertIsInstance(worker, DummyPreflightWorker)
+            self.assertEqual(worker.adapter_id, "usb-test-guid")
+            self.assertTrue(worker.started)
+            self.assertTrue(w._preflight_busy)
+            self.assertEqual(w.preflight_button.text(), "正在自测…")
+            self.assertFalse(w.preflight_button.isEnabled())
+            self.assertFalse(w.start_button.isEnabled())
+            self.assertFalse(w.is_processing)
+            self.assertIn("只读", w.adapter_hint_label.text())
+            worker.checked.emit(report)
+            self.app.processEvents()
+            self.assertIs(w.last_preflight_report, report)
+            info.assert_called_once()
+            self.assertEqual(info.call_args.args[1], "启动前自测：有需注意事项")
+            self.assertEqual(info.call_args.args[2], report.to_text())
+            self.assertIn("建议：先拔插 USB 网卡。", info.call_args.args[2])
+            worker.finished.emit()
+            self.app.processEvents()
+            warning.assert_not_called()
+        self.assertFalse(w._preflight_busy)
+        self.assertIsNone(w._preflight_worker)
+        self.assertTrue(worker.deleted)
+        self.assertEqual(w.preflight_button.text(), "开始前自测")
+        self.assertTrue(w.preflight_button.isEnabled())
+        self.assertTrue(w.start_button.isEnabled())
+        self.assertFalse(w.hotspot.is_running)
+        self.assertIsNone(w._worker)
+
+    def test_manual_preflight_failure_uses_warning_and_clear_failure_title(self):
+        w = self.window
+        report = PreflightReport((PreflightCheck("管理员权限", CheckState.FAIL, "当前进程不是管理员权限。", "请以管理员身份运行。"),))
+        with patch("gui.main_window.PreflightWorker", DummyPreflightWorker), \
+             patch("gui.main_window.QMessageBox.information") as info, \
+             patch("gui.main_window.QMessageBox.warning") as warning:
+            w.on_preflight_clicked()
+            worker = w._preflight_worker
+            worker.checked.emit(report)
+            self.app.processEvents()
+            warning.assert_called_once()
+            self.assertEqual(warning.call_args.args[1], "启动前自测未通过")
+            self.assertTrue(warning.call_args.args[2].startswith("启动前自测未通过，热点未启动。"))
+            self.assertIn("请以管理员身份运行。", warning.call_args.args[2])
+            info.assert_not_called()
+            worker.finished.emit()
+            self.app.processEvents()
+        self.assertIs(w.last_preflight_report, report)
+        self.assertFalse(w._preflight_busy)
+
+    def test_manual_preflight_without_adapter_warns_and_starts_no_worker(self):
+        w = self.window
+        with patch.object(w, "_selected_adapter", return_value=None), \
+             patch("gui.main_window.PreflightWorker") as worker_cls, \
+             patch("gui.main_window.QMessageBox.warning") as warning:
+            w.on_preflight_clicked()
+        worker_cls.assert_not_called()
+        warning.assert_called_once()
+        self.assertEqual(warning.call_args.args[1], "无法自测")
+        self.assertIn("请先选择", warning.call_args.args[2])
+        self.assertFalse(w._preflight_busy)
+
+    def test_worker_stops_before_hotspot_creation_when_preflight_fails(self):
+        manager = MagicMock()
+        report = PreflightReport((PreflightCheck("驱动状态", CheckState.FAIL, "MAC 地址全为零。", "请拔插 USB 网卡。"),))
+        worker = HotspotWorker(manager, "start", "KID", "TestPass123", "usb-test-guid", "auto")
+        failed, recovered = [], []
+        worker.failed.connect(failed.append)
+        worker.recovery_required.connect(lambda action, message: recovered.append((action, message)))
+        with patch("gui.main_window.run_preflight_self_check", return_value=report) as check:
+            worker.run()
+        check.assert_called_once_with("usb-test-guid")
+        self.assertEqual(failed, [report.to_text()])
+        self.assertEqual(recovered, [])
+        manager.create_hotspot.assert_not_called()
+
+    def test_worker_turns_preflight_exception_into_clear_failure_without_starting(self):
+        manager = MagicMock()
+        worker = HotspotWorker(manager, "start", "KID", "TestPass123", "usb-test-guid", "auto")
+        failed = []
+        worker.failed.connect(failed.append)
+        with patch("gui.main_window.run_preflight_self_check", side_effect=RuntimeError("内部细节")):
+            worker.run()
+        self.assertEqual(len(failed), 1)
+        self.assertIn("启动前自测过程出错（RuntimeError）", failed[0])
+        self.assertIn("热点未启动", failed[0])
+        self.assertNotIn("内部细节", failed[0])
+        manager.create_hotspot.assert_not_called()
+
+    def test_stop_worker_never_runs_preflight_self_check(self):
+        manager = MagicMock()
+        worker = HotspotWorker(manager, "stop")
+        failed = []
+        worker.failed.connect(failed.append)
+        with patch("gui.main_window.run_preflight_self_check", side_effect=AssertionError("停止不应运行启动前自测")):
+            worker.run()
+        self.assertEqual(failed, [])
+        manager.stop_hotspot.assert_called_once_with()
+
+    def test_preflight_failure_dialog_uses_dedicated_title_in_task_failure_handler(self):
+        w = self.window
+        with patch.object(w, "_sync_hotspot_ui") as sync, \
+             patch("gui.main_window.QMessageBox.warning") as warning:
+            w._on_task_failed("启动前自测未通过，热点未启动。请先处理以下问题：")
+            self.assertEqual(warning.call_args.args[1], "启动前自测未通过")
+            w._on_task_failed("无法读取网卡")
+            self.assertEqual(warning.call_args.args[1], "热点操作失败")
+        self.assertEqual(sync.call_count, 2)
+
     def test_worker_reports_high_impact_authorization_requirement_without_failed_signal(self):
         manager = MagicMock()
         manager.create_hotspot.side_effect = HighImpactRecoveryRequired("需要单独授权", HighImpactAction.RESTART_WLAN_SERVICE)
@@ -943,7 +1082,8 @@ class MainWindowUiTests(unittest.TestCase):
         recovered, failed = [], []
         worker.recovery_required.connect(lambda action, message: recovered.append((action, message)))
         worker.failed.connect(failed.append)
-        worker.run()
+        with patch("gui.main_window.run_preflight_self_check", return_value=READY_PREFLIGHT):
+            worker.run()
         self.assertEqual(recovered, [("restart_wlan_service", "需要单独授权")])
         self.assertEqual(failed, [])
         manager.create_hotspot.assert_called_once_with("KID", "TestPass123", "usb-test-guid", "auto", None, None)
@@ -953,7 +1093,8 @@ class MainWindowUiTests(unittest.TestCase):
         authorization = HighImpactRecoveryAuthorization(HighImpactAction.RESET_SHARED_ACCESS)
         worker = HotspotWorker(manager, "start", "KID", "TestPass123", "usb-test-guid", "auto", None, None,
                                recovery_authorization=authorization)
-        worker.run()
+        with patch("gui.main_window.run_preflight_self_check", return_value=READY_PREFLIGHT):
+            worker.run()
         manager.create_hotspot.assert_called_once_with(
             "KID", "TestPass123", "usb-test-guid", "auto", None, None, recovery_authorization=authorization,
         )

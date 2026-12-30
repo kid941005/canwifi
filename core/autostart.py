@@ -21,8 +21,6 @@ from typing import Optional
 
 from core.protected_paths import (
     ProtectedPathError,
-    _has_reparse_point,
-    assess_directory_protection,
     ensure_state_subdirectory,
 )
 
@@ -114,28 +112,17 @@ def current_target() -> AutostartTarget:
 
 
 def _validate_autostart_target(target: AutostartTarget) -> None:
-    """自启只允许启动受保护安装目录中的已安装可执行文件，且不能带参数。
+    """只拒绝无法启动的空目标；便携目录、任意文件名和源码启动参数都允许。
 
-    源码运行的解释器、脚本、参数以及用户目录/下载目录中的 exe 都可能被
-    普通用户替换，注册为 HighestAvailable 登录任务等于持久化提权，必须拒绝。
+    登录任务仍以当前用户、HighestAvailable 运行。便携目录可由当前用户替换，
+    因此应只登记正在运行的本程序；不要手动把其他脚本或程序路径传入自启。
     """
     if not isinstance(target, AutostartTarget):
         raise AutostartError("自启目标无效。")
     if not target.command or not os.path.isabs(target.command):
         raise AutostartError("自启程序路径必须是绝对路径。")
-    if target.arguments:
-        raise AutostartError("开机自启只能直接启动受保护安装目录中的 canwifi.exe，不能附加脚本或命令行参数。")
-    command = Path(target.command)
-    if not command.is_file() or _has_reparse_point(str(command)):
-        raise AutostartError("自启程序必须是受保护安装目录中真实存在的 canwifi.exe。")
-    if command.name.casefold() != "canwifi.exe":
-        raise AutostartError("开机自启只能直接启动安装目录中的 canwifi.exe，不能指向其他程序或脚本。")
-    assessment = assess_directory_protection(command.parent)
-    if not assessment.protected:
-        raise AutostartError(
-            "不能为未受保护的位置注册管理员登录自启：程序必须位于受保护的管理员目录（默认 C:\\Program Files\\canwifi），"
-            "且只能启动该目录中的 canwifi.exe。便携目录可直接运行；若要启用登录自启，请把整个程序目录移到受保护目录后再重新勾选。"
-        )
+    if not os.path.isfile(target.command):
+        raise AutostartError("开机自启要启动的程序不存在，请确认 canwifi 文件仍在原位置后重试。")
 
 
 def _autostart_xml_directory() -> str:

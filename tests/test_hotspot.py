@@ -5,6 +5,7 @@ import json
 import os
 import unittest
 import struct
+import subprocess
 import tempfile
 import threading
 import uuid
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 from contextlib import ExitStack
 from unittest.mock import call, patch
 
-from core import hosted_network, hotspot, recovery
+from core import hosted_network, hotspot, netprobe, recovery
 from core.hotspot import (
     DriverBandPolicy,
     HighImpactAction,
@@ -24,7 +25,7 @@ from core.hotspot import (
     ObservedBandMismatch,
     VerificationState,
 )
-from core.netprobe import AdapterInventory
+from core.netprobe import AdapterInventory, Ipv4InterfaceAddress
 
 
 USB_ID = "5d11f36c-dddc-4d8f-af37-3f3c8a1e35f4"
@@ -3194,6 +3195,54 @@ class DriverBandPolicyTests(unittest.TestCase):
         self.assertEqual(records[0].intended_value, 2)
 
 
+class ChannelModePropertyWriterTests(unittest.TestCase):
+    """ChannelMode 必须经 Windows 高级属性接口写入；仅改注册表不会让老驱动切换频段。"""
+
+    def setUp(self):
+        self.entry = hotspot._ChannelModeEntry("0015", 1, 1, USB_ID)
+
+    def test_writer_uses_adapter_property_cmdlet_by_guid_without_restart(self):
+        completed = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch.object(hotspot.subprocess, "run", return_value=completed) as run:
+            hotspot._write_channel_mode(self.entry, 2)
+        args, kwargs = run.call_args
+        command = args[0]
+        script = command[-1]
+        self.assertEqual(command[0], "powershell.exe")
+        self.assertIn("$wanted = '{" + USB_ID + "}'", script)
+        self.assertIn("[string]$_.InterfaceGuid -eq $wanted", script)
+        self.assertIn("Set-NetAdapterAdvancedProperty -Name $adapter.Name -RegistryKeyword 'ChannelMode' -RegistryValue 2 -NoRestart", script)
+        self.assertNotIn("Restart-NetAdapter", script)
+        self.assertNotIn("Set-ItemProperty", script)
+        self.assertNotIn("winreg", script)
+        self.assertTrue(kwargs["capture_output"])
+        self.assertEqual(kwargs["timeout"], 20)
+
+    def test_writer_refuses_missing_or_invalid_adapter_identity(self):
+        for guid in (None, "", "not-a-guid"):
+            with self.subTest(guid=guid):
+                entry = hotspot._ChannelModeEntry("0015", 1, 1, guid)
+                with patch.object(hotspot.subprocess, "run") as run:
+                    with self.assertRaisesRegex(OSError, "缺少网卡标识"):
+                        hotspot._write_channel_mode(entry, 2)
+                run.assert_not_called()
+
+    def test_writer_rejects_unknown_mode_without_running_powershell(self):
+        with patch.object(hotspot.subprocess, "run") as run:
+            with self.assertRaisesRegex(OSError, "不支持的 ChannelMode"):
+                hotspot._write_channel_mode(self.entry, 3)
+        run.assert_not_called()
+
+    def test_writer_reports_cmdlet_rejection_and_timeout_as_oserror(self):
+        rejected = SimpleNamespace(returncode=42, stdout="", stderr="")
+        with patch.object(hotspot.subprocess, "run", return_value=rejected):
+            with self.assertRaisesRegex(OSError, "错误码 42"):
+                hotspot._write_channel_mode(self.entry, 2)
+        with patch.object(hotspot.subprocess, "run", side_effect=subprocess.TimeoutExpired("powershell.exe", 20)):
+            with self.assertRaisesRegex(OSError, "系统调用未完成"):
+                hotspot._write_channel_mode(self.entry, 2)
+
+
 class WifiBandTests(unittest.TestCase):
     class Clock:
         def __init__(self):
@@ -3513,28 +3562,50 @@ class VerificationContractTests(unittest.TestCase):
                 with self.assertRaises(ObservedBandMismatch):
                     hotspot._check_observed_band(requested, observed, allow_unmeasured=True)
 
-    def test_sharing_observer_requires_enabled_public_uplink_and_private_hotspot_pair(self):
-        public = {"enabled": True, "type": 0}
-        private = {"enabled": True, "type": 1}
+    def test_sharing_observer_requires_private_ics_gateway_and_usable_uplink_address(self):
+        gateway = Ipv4InterfaceAddress("192.168.137.1", 24)
+        uplink = Ipv4InterfaceAddress("192.168.13.32", 24)
         cases = [
-            ("confirmed", {INTEL_ID: public, USB_ID: private}, VerificationState.CONFIRMED),
-            ("swapped_types", {INTEL_ID: private, USB_ID: public}, VerificationState.UNCONFIRMED),
-            ("public_disabled", {INTEL_ID: {"enabled": False, "type": 0}, USB_ID: private}, VerificationState.UNCONFIRMED),
-            ("private_disabled", {INTEL_ID: public, USB_ID: {"enabled": False, "type": 1}}, VerificationState.UNCONFIRMED),
-            ("private_wrong_type", {INTEL_ID: public, USB_ID: {"enabled": True, "type": 0}}, VerificationState.UNCONFIRMED),
-            ("missing_private", {INTEL_ID: public}, VerificationState.UNCONFIRMED),
-            ("empty", {}, VerificationState.UNCONFIRMED),
+            ("confirmed", (gateway,), (uplink,), VerificationState.CONFIRMED),
+            ("private_wrong_address", (Ipv4InterfaceAddress("192.168.137.2", 24),), (uplink,), VerificationState.UNCONFIRMED),
+            ("private_wrong_prefix", (Ipv4InterfaceAddress("192.168.137.1", 16),), (uplink,), VerificationState.UNCONFIRMED),
+            ("private_only_apipa", (Ipv4InterfaceAddress("169.254.39.225", 16),), (uplink,), VerificationState.UNCONFIRMED),
+            ("private_missing", (), (uplink,), VerificationState.UNCONFIRMED),
+            ("uplink_only_apipa", (gateway,), (Ipv4InterfaceAddress("169.254.1.2", 16),), VerificationState.UNCONFIRMED),
+            ("uplink_unspecified", (gateway,), (Ipv4InterfaceAddress("0.0.0.0", 0),), VerificationState.UNCONFIRMED),
+            ("uplink_missing", (gateway,), (), VerificationState.UNCONFIRMED),
         ]
-        for label, rows, expected in cases:
+        for label, private_addresses, uplink_addresses, expected in cases:
             with self.subTest(case=label):
-                with patch.object(hosted_network, "read_ics_sharing", return_value=rows) as read:
+                def lookup(guid):
+                    self.assertIn(guid, (INTEL_ID, USB_ID))
+                    return private_addresses if guid == USB_ID else uplink_addresses
+                with patch.object(netprobe, "read_ipv4_addresses", side_effect=lookup) as read:
                     state = hotspot._observe_hotspot_sharing(INTEL_ID.upper(), "{" + USB_ID + "}")
                 self.assertIs(state, expected)
-                read.assert_called_once_with((INTEL_ID.upper(), "{" + USB_ID + "}"))
-        with patch.object(hosted_network, "read_ics_sharing", side_effect=hosted_network.HostedNetworkError("读取失败")):
+                self.assertEqual(read.call_args_list, [call(USB_ID), call(INTEL_ID)])
+        with patch.object(netprobe, "read_ipv4_addresses", side_effect=OSError("IP Helper 不可用")):
             self.assertIs(hotspot._observe_hotspot_sharing(INTEL_ID, USB_ID), VerificationState.UNCONFIRMED)
-        with patch.object(hosted_network, "read_ics_sharing", return_value=["not", "a", "mapping"]):
-            self.assertIs(hotspot._observe_hotspot_sharing(INTEL_ID, USB_ID), VerificationState.UNCONFIRMED)
+        for bad_guid in ("", "not-a-guid", None):
+            with self.subTest(bad_guid=bad_guid), patch.object(netprobe, "read_ipv4_addresses") as read:
+                self.assertIs(hotspot._observe_hotspot_sharing(INTEL_ID, bad_guid), VerificationState.UNCONFIRMED)
+                read.assert_not_called()
+
+    def test_sharing_observer_accepts_live_gateway_even_when_legacy_hnetcfg_flags_are_false(self):
+        """真机回归：WinRT 热点活跃时 HNetCfg 仍全为 false，但 WFD 已拿到 ICS 网关。"""
+        gateway = Ipv4InterfaceAddress("192.168.137.1", 24)
+        uplink = Ipv4InterfaceAddress("192.168.13.32", 24)
+        legacy_rows = {
+            INTEL_ID: {"enabled": False, "type": 0},
+            USB_ID: {"enabled": False, "type": 0},
+        }
+        with (
+            patch.object(hosted_network, "read_ics_sharing", return_value=legacy_rows) as legacy,
+            patch.object(netprobe, "read_ipv4_addresses", side_effect=[(gateway,), (uplink,)]),
+        ):
+            state = hotspot._observe_hotspot_sharing(INTEL_ID, USB_ID)
+        self.assertIs(state, VerificationState.CONFIRMED)
+        legacy.assert_not_called()
 
     def test_sharing_confirmation_polls_with_bounded_fake_clock_until_confirmed(self):
         class FakeClock:

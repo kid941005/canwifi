@@ -2,11 +2,11 @@
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from core import autostart
@@ -434,67 +434,55 @@ class SchtasksOperationTests(unittest.TestCase):
         self.assertIn("找不到 Windows 任务计划程序", str(caught.exception))
 
 
-class AutostartTargetSecurityTests(unittest.TestCase):
-    def _target(self, arguments=""):
+class AutostartTargetValidationTests(unittest.TestCase):
+    def _target(self, name="canwifi.exe", arguments=""):
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
-        executable = os.path.join(directory, "canwifi.exe")
+        executable = os.path.join(directory, name)
         with open(executable, "wb") as stream:
             stream.write(b"MZ")
         return AutostartTarget(executable, arguments, directory), directory
 
-    def test_only_argument_free_executable_in_protected_directory_is_accepted(self):
+    def test_executable_in_user_writable_portable_directory_is_accepted(self):
         target, directory = self._target()
-        with patch.object(autostart, "assess_directory_protection", return_value=SimpleNamespace(protected=True)) as assess:
-            autostart._validate_autostart_target(target)
-        assess.assert_called_once()
-        self.assertEqual(os.path.normcase(str(assess.call_args.args[0])), os.path.normcase(directory))
+        self.assertTrue(autostart._validate_autostart_target(target) is None)
+        self.addCleanup(shutil.rmtree, directory, True)
 
-    def test_unprotected_directory_is_rejected_before_registration(self):
-        target, _ = self._target()
-        with patch.object(autostart, "assess_directory_protection", return_value=SimpleNamespace(protected=False)), \
-             patch.object(autostart, "_run") as run, \
-             patch.object(autostart, "_current_user_name", return_value=USER):
-            with self.assertRaises(AutostartError) as caught:
-                autostart.set_autostart(True, target)
-        self.assertIn("未受保护", str(caught.exception))
-        self.assertIn("便携目录可直接运行", str(caught.exception))
-        self.assertIn("受保护目录", str(caught.exception))
-        run.assert_not_called()
+    def test_any_executable_name_is_accepted_in_portable_directory(self):
+        target, _ = self._target("canwifi-portable.exe")
+        autostart._validate_autostart_target(target)
 
-    def test_arguments_are_rejected_so_no_writable_script_can_be_scheduled(self):
-        target, _ = self._target(arguments=r'"D:\writable\main.py"')
-        with patch.object(autostart, "assess_directory_protection") as assess:
-            with self.assertRaises(AutostartError) as caught:
-                autostart._validate_autostart_target(target)
-        self.assertIn("不能附加脚本或命令行参数", str(caught.exception))
-        assess.assert_not_called()
+    def test_source_interpreter_and_script_arguments_are_accepted(self):
+        target, _ = self._target("pythonw.exe", subprocess.list2cmdline([r"D:\writable\main.py"]))
+        autostart._validate_autostart_target(target)
 
-    def test_relative_missing_or_reparse_target_is_rejected(self):
+    def test_relative_or_missing_target_is_still_rejected(self):
         with self.assertRaises(AutostartError):
             autostart._validate_autostart_target(AutostartTarget("canwifi.exe", "", ""))
         with tempfile.TemporaryDirectory() as directory:
             missing = AutostartTarget(os.path.join(directory, "missing.exe"), "", directory)
             with self.assertRaises(AutostartError):
                 autostart._validate_autostart_target(missing)
-            existing = os.path.join(directory, "canwifi.exe")
-            with open(existing, "wb") as stream:
-                stream.write(b"MZ")
-            with patch.object(autostart, "_has_reparse_point", return_value=True), \
-                 patch.object(autostart, "assess_directory_protection", return_value=SimpleNamespace(protected=True)):
-                with self.assertRaises(AutostartError):
-                    autostart._validate_autostart_target(AutostartTarget(existing, "", directory))
 
-    def test_other_executable_name_is_rejected_even_in_protected_directory(self):
-        directory = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, directory, True)
-        other = os.path.join(directory, "other-tool.exe")
-        with open(other, "wb") as stream:
-            stream.write(b"MZ")
-        with patch.object(autostart, "assess_directory_protection", return_value=SimpleNamespace(protected=True)):
-            with self.assertRaises(AutostartError) as caught:
-                autostart._validate_autostart_target(AutostartTarget(other, "", directory))
-        self.assertIn("只能直接启动安装目录中的 canwifi.exe", str(caught.exception))
+    @patch.object(autostart, "_current_user_name", return_value=USER)
+    def test_portable_target_roundtrips_through_create_and_readback(self, _user):
+        target, directory = self._target("canwifi-portable.exe")
+        saved = {}
+        def fake_run(args, timeout=20.0):
+            if args[0] == "/Create":
+                self.assertEqual(os.path.dirname(args[4]), directory, "临时 XML 仍写入受保护状态目录的测试替身")
+                with open(args[4], "rb") as stream:
+                    saved["xml"] = stream.read().decode("utf-16")
+                return _result(0, text="SUCCESS")
+            if args[0] == "/Query":
+                return _result(0, text=saved["xml"])
+            raise AssertionError(args)
+        with patch.object(autostart, "_autostart_xml_directory", return_value=directory), \
+             patch.object(autostart, "_run", side_effect=fake_run):
+            status = autostart.set_autostart(True, target)
+        self.assertTrue(status.is_active)
+        self.assertEqual(status.command, target.command)
+        self.assertEqual(status.arguments, "")
 
     def test_xml_directory_maps_protection_failure_to_autostart_error(self):
         from core.protected_paths import ProtectedPathError

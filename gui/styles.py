@@ -238,6 +238,27 @@ QComboBox QAbstractItemView::item {
     padding-left: 8px;
 }
 
+#preflightLink {
+    background-color: transparent;
+    color: #2563EB;
+    border: 1px solid #BFDBFE;
+    border-radius: 8px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+#preflightLink:hover {
+    background-color: #EFF6FF;
+    color: #1D4ED8;
+    border-color: #93C5FD;
+}
+
+#preflightLink:disabled {
+    color: #94A3B8;
+    border-color: #E2E8F0;
+}
+
 #secondaryButton {
     background-color: #FFFFFF;
     color: #334155;

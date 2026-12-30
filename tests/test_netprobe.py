@@ -220,6 +220,21 @@ class NativeSnapshotLaunchTests(unittest.TestCase):
 
 
 
+class Ipv4ObservationTests(unittest.TestCase):
+    def test_prefix_length_requires_a_contiguous_mask(self):
+        for mask, expected in ((0xFFFFFFFF, 32), (0xFFFFFF00, 24), (0xFFFFF000, 20), (0xFF000000, 8), (0, 0)):
+            with self.subTest(mask=hex(mask)):
+                self.assertEqual(netprobe._prefix_length_from_mask(mask), expected)
+        for mask in (-1, 0x100000000, 0x00FFFFFF, 0xFFFF00FF, "24", True):
+            with self.subTest(invalid=mask), self.assertRaises(ValueError):
+                netprobe._prefix_length_from_mask(mask)
+
+    def test_invalid_guid_is_rejected_before_calling_windows_api(self):
+        for guid in ("", "not-a-guid", None):
+            with self.subTest(guid=guid), self.assertRaises(ValueError):
+                netprobe.read_ipv4_addresses(guid)
+
+
 class HotspotNativeIntegrationTests(unittest.TestCase):
     def test_query_uses_native_mapping_without_starting_powershell(self):
         expected = {GUID_LOWER: _fields(_record())}
